@@ -1,0 +1,118 @@
+using Spoke.Ego.Client;
+using Spoke.Ego.Core;
+using Spoke.Ego.Daemon;
+
+namespace Spoke.Ego.Tests;
+
+public sealed class PipeIntegrationTests : IDisposable
+{
+    private readonly string _tempDir = Path.Combine(Path.GetTempPath(), "ego-pipe-" + Guid.NewGuid().ToString("N"));
+
+    public PipeIntegrationTests() => Directory.CreateDirectory(_tempDir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempDir, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public async Task EndToEnd_NamedPipe_VerifiedCaller_AndLiveRevocationPush()
+    {
+        string pipeName = "Roda.Ego.Test." + Guid.NewGuid().ToString("N");
+        string currentExe = Environment.ProcessPath!;
+        string currentHash = WindowsCallerVerifier.ComputeFileSha256(currentExe);
+
+        // Register current test runner binary as roda-shell via real WindowsCallerVerifier (3852A)
+        var verifier = new WindowsCallerVerifier([
+            new TrustedCallerEntry(EgoConstants.RodaShellCallerId, currentExe, currentHash)
+        ]);
+
+        var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"), new DpapiMasterKeyProtector());
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"));
+        var replay = new ReplayGuard();
+        var audit = new AuditLog(Path.Combine(_tempDir, "audit.jsonl"));
+        var consent = new AlwaysAllowConsent();
+        var prompter = new AlwaysAllowPrompter();
+
+        EgoService? service = null;
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        service = new EgoService(vault, grants, replay, audit, consent, prompter, server);
+        server.Start();
+
+        await using EgoClient client = await EgoClient.ConnectAsync(pipeName);
+
+        // 1. Ping verifies caller identity over real Windows named pipe
+        PingResult ping = await client.PingAsync();
+        Assert.Equal(EgoConstants.RodaShellCallerId, ping.CallerId);
+        Assert.Equal(1, ping.ProtocolVersion);
+
+        // 2. Set & Get secret
+        SecretSetResult setRes = await client.SetSecretAsync("garrio/history-key", "History Key", "pipe-secret-123");
+        Assert.Equal(1, setRes.Version);
+
+        SecretExistsResult exists = await client.SecretExistsAsync("garrio/history-key");
+        Assert.True(exists.Exists);
+        Assert.Equal(1, exists.Version);
+
+        SecretGetResult getRes = await client.GetSecretAsync("garrio/history-key", "Test read");
+        Assert.Equal("pipe-secret-123", getRes.Value);
+
+        // 3. Live grant.revoked push notification delivered to connected client
+        var revokedTcs = new TaskCompletionSource<GrantRevokedNotification>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.GrantRevoked += n => revokedTcs.TrySetResult(n);
+
+        GrantRevokeResult rev = await client.RevokeGrantAsync(EgoConstants.RodaShellCallerId, "garrio/history-key");
+        Assert.Equal(1, rev.NotifiedConnections);
+
+        GrantRevokedNotification received = await revokedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("garrio/history-key", received.Scope);
+        Assert.Equal("user_revoked", received.Reason);
+
+        // 4. Audit chain verifies over RPC
+        AuditVerifyResult verify = await client.VerifyAuditAsync();
+        Assert.True(verify.Valid);
+        Assert.True(verify.EntriesChecked >= 3);
+    }
+
+    [Fact]
+    public async Task UntrustedCallerHash_IsRejectedOnConnect()
+    {
+        string pipeName = "Roda.Ego.Untrusted." + Guid.NewGuid().ToString("N");
+        string currentExe = Environment.ProcessPath!;
+
+        // Manifest expects a different hash than the actual test runner binary
+        var verifier = new WindowsCallerVerifier([
+            new TrustedCallerEntry(EgoConstants.RodaShellCallerId, currentExe, new string('0', 64))
+        ]);
+
+        var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"), new DpapiMasterKeyProtector());
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"));
+        EgoService? service = null;
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        service = new EgoService(vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit.jsonl")),
+            new AlwaysAllowConsent(), new AlwaysAllowPrompter(), server);
+        server.Start();
+
+        await using EgoClient client = await EgoClient.ConnectAsync(pipeName);
+        await Assert.ThrowsAnyAsync<Exception>(() => client.PingAsync());
+    }
+
+    [Fact]
+    public async Task TryConnectAsync_ReturnsNull_WhenDaemonNotRunning()
+    {
+        EgoClient? client = await EgoClient.TryConnectAsync("Roda.Ego.NonExistent." + Guid.NewGuid().ToString("N"), timeoutMs: 150);
+        Assert.Null(client);
+    }
+
+    private sealed class AlwaysAllowConsent : IConsentVerifier
+    {
+        public Task<bool> IsAvailableAsync(CancellationToken ct = default) => Task.FromResult(true);
+        public Task<bool> RequestConsentAsync(string message, CancellationToken ct = default) => Task.FromResult(true);
+    }
+
+    private sealed class AlwaysAllowPrompter : IApprovalPrompter
+    {
+        public Task<ApprovalDecision> PromptAsync(string callerId, string secretId, string label, string? reason, CancellationToken ct = default) =>
+            Task.FromResult(ApprovalDecision.AlwaysAllow);
+    }
+}

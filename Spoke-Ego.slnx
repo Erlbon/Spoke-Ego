@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Ego.Core/Ego.Core.csproj" />
+    <Project Path="src/Ego.Daemon/Ego.Daemon.csproj" />
+    <Project Path="src/Ego.Client/Ego.Client.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Ego.Tests/Ego.Tests.csproj" />
+  </Folder>
+</Solution>
