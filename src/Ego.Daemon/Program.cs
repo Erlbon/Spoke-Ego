@@ -22,12 +22,11 @@ var grants = new GrantStore(Path.Combine(dataDir, "grants.json"));
 var replay = new ReplayGuard();
 var audit = new AuditLog(Path.Combine(dataDir, "audit.jsonl"));
 var consent = new WindowsHelloConsentVerifier();
-var prompter = new DenyByDefaultPrompter();
 var verifier = WindowsCallerVerifier.FromManifestFile(manifestPath);
 
 EgoService? service = null;
 await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
-service = new EgoService(vault, grants, replay, audit, consent, prompter, server);
+service = new EgoService(vault, grants, replay, audit, consent, server, server);
 
 using var shutdown = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>

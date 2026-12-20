@@ -2,15 +2,17 @@ using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text.Json.Serialization;
 using Spoke.Ego.Core;
 using StreamJsonRpc;
 
 namespace Spoke.Ego.Daemon;
 
 /// <summary>
-/// User-SID-locked local named-pipe JSON-RPC server with live grant/secret notifications.
+/// User-SID-locked local named-pipe JSON-RPC server with live grant/secret notifications
+/// and interactive approval prompt routing to the connected roda-shell UI (3858A, 3862A).
 /// </summary>
-public sealed class EgoPipeServer : IGrantNotificationSink, IAsyncDisposable
+public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, IAsyncDisposable
 {
     private readonly string _pipeName;
     private readonly ICallerVerifier _callerVerifier;
@@ -151,6 +153,51 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IAsyncDisposable
             }
         }
     }
+
+    public async Task<ApprovalDecision> PromptAsync(
+        string callerId,
+        string secretId,
+        string label,
+        string? reason,
+        CancellationToken ct = default)
+    {
+        ClientConnection? shell = _connections.Values.FirstOrDefault(
+            c => string.Equals(c.CallerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal));
+        if (shell is null)
+            return ApprovalDecision.Deny;
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(60));
+
+        try
+        {
+            var req = new ApprovalPromptRequest(callerId, secretId, label, reason);
+            ApprovalPromptResponse? res = await shell.Rpc.InvokeWithParameterObjectAsync<ApprovalPromptResponse>(
+                "approval.prompt", req, timeoutCts.Token).ConfigureAwait(false);
+
+            if (res is not null && Enum.TryParse<ApprovalDecision>(res.Decision, ignoreCase: true, out ApprovalDecision parsed))
+                return parsed;
+
+            return ApprovalDecision.Deny;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new EgoException(EgoErrorCode.PromptTimeout, "Approval prompt timed out with no user response.");
+        }
+        catch
+        {
+            return ApprovalDecision.Deny;
+        }
+    }
+
+    private sealed record ApprovalPromptRequest(
+        [property: JsonPropertyName("caller_id")] string CallerId,
+        [property: JsonPropertyName("secret_id")] string SecretId,
+        [property: JsonPropertyName("label")] string Label,
+        [property: JsonPropertyName("reason")] string? Reason);
+
+    private sealed record ApprovalPromptResponse(
+        [property: JsonPropertyName("decision")] string Decision);
 
     private static NamedPipeServerStream CreateSecurePipeStream(string pipeName)
     {

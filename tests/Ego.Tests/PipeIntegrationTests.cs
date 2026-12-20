@@ -104,6 +104,91 @@ public sealed class PipeIntegrationTests : IDisposable
         Assert.Null(client);
     }
 
+    [Fact]
+    public async Task LiveApprovalPrompt_RoutesToConnectedRodaShell_AndUpgradesGrant()
+    {
+        string pipeName = "Roda.Ego.Prompt." + Guid.NewGuid().ToString("N");
+        int connectCount = 0;
+        var verifier = new SequenceCallerVerifier(() =>
+            Interlocked.Increment(ref connectCount) == 1 ? EgoConstants.RodaShellCallerId : "spoke-garrio");
+
+        var vault = new VaultStore(Path.Combine(_tempDir, "vault-prompt.json"), new DpapiMasterKeyProtector());
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants-prompt.json"));
+        EgoService? service = null;
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        service = new EgoService(
+            vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-prompt.jsonl")),
+            new AlwaysAllowConsent(), server, server);
+        server.Start();
+
+        await using EgoClient shell = await EgoClient.ConnectAsync(pipeName);
+        int promptCalls = 0;
+        shell.ApprovalPromptHandler = (caller, secretId, label, reason) =>
+        {
+            promptCalls++;
+            Assert.Equal("spoke-garrio", caller);
+            Assert.Equal("garrio/history-key", secretId);
+            return Task.FromResult(ApprovalDecision.AlwaysAllow);
+        };
+
+        // Ensure shell connection is registered on server before Spoke connects
+        Assert.Equal(EgoConstants.RodaShellCallerId, (await shell.PingAsync()).CallerId);
+        await shell.SetSecretAsync("garrio/history-key", "Chat history key", "super-secret", ownerCaller: "spoke-garrio");
+
+        await using EgoClient garrio = await EgoClient.ConnectAsync(pipeName);
+        SecretGetResult first = await garrio.GetSecretAsync("garrio/history-key", "Open archive");
+        Assert.Equal("super-secret", first.Value);
+        Assert.Equal(1, promptCalls);
+
+        // Second read is now Silent (no second prompt)
+        SecretGetResult second = await garrio.GetSecretAsync("garrio/history-key", "Open archive again");
+        Assert.Equal("super-secret", second.Value);
+        Assert.Equal(1, promptCalls);
+    }
+
+    [Fact]
+    public async Task CallerManifest_ReloadsAutomaticallyWhenFileChanges()
+    {
+        string pipeName = "Roda.Ego.Reload." + Guid.NewGuid().ToString("N");
+        string manifestPath = Path.Combine(_tempDir, "callers.json");
+        File.WriteAllText(manifestPath, "[]");
+
+        var verifier = WindowsCallerVerifier.FromManifestFile(manifestPath);
+        var vault = new VaultStore(Path.Combine(_tempDir, "vault-reload.json"), new DpapiMasterKeyProtector());
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants-reload.json"));
+        EgoService? service = null;
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        service = new EgoService(
+            vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-reload.jsonl")),
+            new AlwaysAllowConsent(), server, server);
+        server.Start();
+
+        // Initially untrusted
+        await using (EgoClient blocked = await EgoClient.ConnectAsync(pipeName))
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => blocked.PingAsync());
+        }
+
+        // Update callers.json on disk without restarting daemon
+        string exe = Environment.ProcessPath!;
+        string hash = WindowsCallerVerifier.ComputeFileSha256(exe);
+        string json = System.Text.Json.JsonSerializer.Serialize(new[]
+        {
+            new TrustedCallerEntry(EgoConstants.RodaShellCallerId, exe, hash)
+        });
+        File.WriteAllText(manifestPath, json);
+        File.SetLastWriteTimeUtc(manifestPath, DateTime.UtcNow.AddSeconds(2));
+
+        await using EgoClient allowed = await EgoClient.ConnectAsync(pipeName);
+        PingResult ping = await allowed.PingAsync();
+        Assert.Equal(EgoConstants.RodaShellCallerId, ping.CallerId);
+    }
+
+    private sealed class SequenceCallerVerifier(Func<string> nextCaller) : ICallerVerifier
+    {
+        public string VerifyClient(System.IO.Pipes.NamedPipeServerStream pipe) => nextCaller();
+    }
+
     private sealed class AlwaysAllowConsent : IConsentVerifier
     {
         public Task<bool> IsAvailableAsync(CancellationToken ct = default) => Task.FromResult(true);

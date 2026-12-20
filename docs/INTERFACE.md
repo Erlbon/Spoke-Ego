@@ -236,6 +236,11 @@ Sent to subscribed/owning callers when a secret is created, updated, or deleted 
 }
 ```
 
+### `approval.prompt` (Daemon → `roda-shell` RPC Request)
+Sent with an `id` to the connected `roda-shell` client when a caller requests a secret whose grant policy is `AskOnce` or `AskEveryTime` (`3858A`, `3862A`). Fails closed (`Deny`) if `roda-shell` is not connected, and returns `EGO_PROMPT_TIMEOUT` if the user does not answer within 60 seconds.
+- **Params:** `{ "caller_id": "spoke-garrio", "secret_id": "garrio/history-key", "label": "Chat history key", "reason": "Open chat history archive" }`
+- **Result:** `{ "decision": "AllowOnce" | "AlwaysAllow" | "RequireWindowsHello" | "Deny" }`
+
 ---
 
 ## 6. Error Codes

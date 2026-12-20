@@ -25,20 +25,60 @@ public sealed class WindowsCallerVerifier : ICallerVerifier
 {
     private const uint ProcessQueryLimitedInformation = 0x1000;
 
-    private readonly IReadOnlyList<TrustedCallerEntry> _entries;
+    private readonly string? _manifestPath;
+    private readonly object _reloadLock = new();
+    private IReadOnlyList<TrustedCallerEntry> _entries;
+    private DateTime _lastWriteUtc;
 
     public WindowsCallerVerifier(IReadOnlyList<TrustedCallerEntry> entries)
     {
         _entries = entries ?? [];
     }
 
-    public static WindowsCallerVerifier FromManifestFile(string manifestPath)
+    private WindowsCallerVerifier(string manifestPath)
     {
-        if (!File.Exists(manifestPath))
-            return new WindowsCallerVerifier([]);
+        _manifestPath = manifestPath;
+        _entries = LoadEntries(manifestPath, out _lastWriteUtc);
+    }
 
-        TrustedCallerEntry[] entries = JsonSerializer.Deserialize<TrustedCallerEntry[]>(File.ReadAllBytes(manifestPath)) ?? [];
-        return new WindowsCallerVerifier(entries);
+    public static WindowsCallerVerifier FromManifestFile(string manifestPath)
+        => new(manifestPath);
+
+    private static IReadOnlyList<TrustedCallerEntry> LoadEntries(string path, out DateTime lastWriteUtc)
+    {
+        if (!File.Exists(path))
+        {
+            lastWriteUtc = DateTime.MinValue;
+            return [];
+        }
+
+        lastWriteUtc = File.GetLastWriteTimeUtc(path);
+        return JsonSerializer.Deserialize<TrustedCallerEntry[]>(File.ReadAllBytes(path)) ?? [];
+    }
+
+    private IReadOnlyList<TrustedCallerEntry> GetCurrentEntries()
+    {
+        if (_manifestPath is null)
+            return _entries;
+
+        lock (_reloadLock)
+        {
+            DateTime currentWrite = File.Exists(_manifestPath)
+                ? File.GetLastWriteTimeUtc(_manifestPath)
+                : DateTime.MinValue;
+            if (currentWrite != _lastWriteUtc)
+            {
+                try
+                {
+                    _entries = LoadEntries(_manifestPath, out _lastWriteUtc);
+                }
+                catch
+                {
+                    // Keep last known good manifest if file is mid-replace.
+                }
+            }
+            return _entries;
+        }
     }
 
     public string VerifyClient(NamedPipeServerStream pipe)
@@ -50,7 +90,7 @@ public sealed class WindowsCallerVerifier : ICallerVerifier
         string actualHash = ComputeFileSha256(exePath);
         string normalizedExe = Path.GetFullPath(exePath);
 
-        foreach (TrustedCallerEntry entry in _entries)
+        foreach (TrustedCallerEntry entry in GetCurrentEntries())
         {
             if (string.IsNullOrWhiteSpace(entry.CallerId) || string.IsNullOrWhiteSpace(entry.Sha256))
                 continue;

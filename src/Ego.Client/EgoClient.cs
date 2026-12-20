@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text.Json.Serialization;
 using Spoke.Ego.Core;
 using StreamJsonRpc;
 
@@ -18,6 +19,7 @@ public sealed class EgoClient : IAsyncDisposable
 
     public event Action<GrantRevokedNotification>? GrantRevoked;
     public event Action<SecretChangedNotification>? SecretChanged;
+    public Func<string, string, string, string?, Task<ApprovalDecision>>? ApprovalPromptHandler { get; set; }
 
     private EgoClient(NamedPipeClientStream pipe, TimeProvider time)
     {
@@ -154,5 +156,25 @@ public sealed class EgoClient : IAsyncDisposable
         [JsonRpcMethod("secret.changed", UseSingleObjectParameterDeserialization = true)]
         public void OnSecretChanged(SecretChangedNotification notification) =>
             owner.SecretChanged?.Invoke(notification);
+
+        [JsonRpcMethod("approval.prompt", UseSingleObjectParameterDeserialization = true)]
+        public async Task<ApprovalPromptResponse> OnApprovalPromptAsync(ApprovalPromptRequest request)
+        {
+            if (owner.ApprovalPromptHandler is null)
+                return new ApprovalPromptResponse(ApprovalDecision.Deny.ToString());
+
+            ApprovalDecision decision = await owner.ApprovalPromptHandler(
+                request.CallerId, request.SecretId, request.Label, request.Reason).ConfigureAwait(false);
+            return new ApprovalPromptResponse(decision.ToString());
+        }
     }
+
+    private sealed record ApprovalPromptRequest(
+        [property: JsonPropertyName("caller_id")] string CallerId,
+        [property: JsonPropertyName("secret_id")] string SecretId,
+        [property: JsonPropertyName("label")] string Label,
+        [property: JsonPropertyName("reason")] string? Reason);
+
+    private sealed record ApprovalPromptResponse(
+        [property: JsonPropertyName("decision")] string Decision);
 }
