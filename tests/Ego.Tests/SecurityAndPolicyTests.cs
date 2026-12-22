@@ -7,6 +7,7 @@ namespace Spoke.Ego.Tests;
 public sealed class SecurityAndPolicyTests : IDisposable
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), "ego-sec-" + Guid.NewGuid().ToString("N"));
+    private static readonly byte[] TestKey = new byte[32];
 
     public SecurityAndPolicyTests() => Directory.CreateDirectory(_tempDir);
 
@@ -40,7 +41,7 @@ public sealed class SecurityAndPolicyTests : IDisposable
     public void AuditLog_DetectsTamperedAndDeletedEntries()
     {
         string auditPath = Path.Combine(_tempDir, "audit.jsonl");
-        var log = new AuditLog(auditPath);
+        var log = new AuditLog(auditPath, TestKey, adoptUnsealed: true);
         log.Append("spoke-garrio", "secret.set", "garrio/history-key", "created", "owner");
         log.Append("spoke-garrio", "secret.get", "garrio/history-key", "allowed", "Silent");
         log.Append("roda-shell", "grant.revoke", "garrio/history-key", "revoked", "spoke-garrio");
@@ -69,9 +70,9 @@ public sealed class SecurityAndPolicyTests : IDisposable
     public async Task EgoService_EnforcesCrossCallerIsolation_WindowsHello_AndMigration()
     {
         var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"), new DpapiMasterKeyProtector());
-        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"));
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"), TestKey, adoptUnsealed: true);
         var replay = new ReplayGuard();
-        var audit = new AuditLog(Path.Combine(_tempDir, "audit.jsonl"));
+        var audit = new AuditLog(Path.Combine(_tempDir, "audit.jsonl"), TestKey, adoptUnsealed: true);
         var consent = new StubConsentVerifier(available: true, result: false);
         var prompter = new StubPrompter(ApprovalDecision.AlwaysAllow);
         var sink = new RecordingNotificationSink();
@@ -98,7 +99,7 @@ public sealed class SecurityAndPolicyTests : IDisposable
         Assert.Equal(EgoErrorCode.Denied, crossEx.ErrorCode);
 
         // Upgrade Garrio's grant to WindowsHello -> fails when consent returns false, succeeds when true
-        service.GrantSet(EgoConstants.RodaShellCallerId, new GrantSetRequest(FreshMeta(), "spoke-garrio", "garrio/history-key", GrantPolicy.WindowsHello));
+        await service.GrantSetAsync(EgoConstants.RodaShellCallerId, new GrantSetRequest(FreshMeta(), "spoke-garrio", "garrio/history-key", GrantPolicy.WindowsHello));
         var helloEx = await Assert.ThrowsAsync<EgoException>(() =>
             service.SecretGetAsync("spoke-garrio", new SecretGetRequest(FreshMeta(), "garrio/history-key")));
         Assert.Equal(EgoErrorCode.HelloFailed, helloEx.ErrorCode);
@@ -119,6 +120,146 @@ public sealed class SecurityAndPolicyTests : IDisposable
         Assert.DoesNotContain("my-garrio-key", rawAudit);
     }
 
+    [Fact]
+    public void AuditLog_ReportsACutOffEndAndADeletedLog_AlsoAfterRestartAndNewEntries()
+    {
+        string auditPath = Path.Combine(_tempDir, "audit.jsonl");
+        var log = new AuditLog(auditPath, TestKey, adoptUnsealed: true);
+        for (int i = 0; i < 4; i++)
+            log.Append("spoke-garrio", "secret.get", "garrio/history-key", "allowed", "Silent");
+
+        File.WriteAllLines(auditPath, File.ReadAllLines(auditPath)[..2]);
+        Assert.Equal(3, log.Verify().FirstBrokenSeq);
+
+        var restarted = new AuditLog(auditPath, TestKey, adoptUnsealed: false);
+        restarted.Append("spoke-garrio", "secret.get", "garrio/history-key", "allowed", "Silent");
+        Assert.Equal(3, restarted.Verify().FirstBrokenSeq);
+
+        File.Delete(auditPath);
+        File.Delete(Path.Combine(_tempDir, "audit.head.json"));
+        Assert.False(new AuditLog(auditPath, TestKey, adoptUnsealed: false).Verify().Valid);
+    }
+
+    [Fact]
+    public void AuditLog_StartsAfterAHalfWrittenLine_AndTheChainGoesOn()
+    {
+        string auditPath = Path.Combine(_tempDir, "audit.jsonl");
+        new AuditLog(auditPath, TestKey, adoptUnsealed: true).Append("roda-shell", "secret.set", "garrio/history-key", "created", "owner");
+        File.AppendAllText(auditPath, "{\"seq\":2,\"ts\":\"2026");
+
+        var log = new AuditLog(auditPath, TestKey, adoptUnsealed: false);
+
+        Assert.True(log.Verify().Valid);
+        Assert.Equal("audit.repair", log.Tail()[^1].Action);
+        Assert.Single(Directory.GetFiles(_tempDir, "audit.damaged-*.jsonl"));
+    }
+
+    [Fact]
+    public void Grants_EditedOrWithoutAPolicy_AreDropped()
+    {
+        string path = Path.Combine(_tempDir, "grants.json");
+        new GrantStore(path, TestKey, adoptUnsealed: true).SetGrant("spoke-quaero", "garrio/history-key", GrantPolicy.Deny);
+        File.WriteAllText(path, File.ReadAllText(path).Replace("Deny", "Silent"));
+
+        var edited = new GrantStore(path, TestKey, adoptUnsealed: false);
+        Assert.True(edited.WasReset);
+        Assert.Equal(GrantPolicy.Deny, edited.ResolvePolicy("spoke-quaero", "garrio/history-key", "spoke-garrio"));
+
+        File.WriteAllText(path, """[{"grant_id":"1","caller_id":"spoke-quaero","scope":"garrio/history-key","updated_utc":"2026-12-22T00:00:00Z"}]""");
+        var withoutPolicy = new GrantStore(path, TestKey, adoptUnsealed: true);
+        Assert.Equal(GrantPolicy.Deny, withoutPolicy.ResolvePolicy("spoke-quaero", "garrio/history-key", "spoke-garrio"));
+    }
+
+    [Fact]
+    public async Task Revoke_NeverLoosensAccess()
+    {
+        (EgoService service, VaultStore vault, GrantStore grants) = CreateService(new StubPrompter(ApprovalDecision.Deny));
+        vault.Set("garrio/history-key", "Key", "v"u8, "utf8", "spoke-garrio", "personal");
+        Task Revoke(string scope) => service.GrantRevokeAsync(EgoConstants.RodaShellCallerId, new GrantRevokeRequest(FreshMeta(), "spoke-garrio", scope));
+        GrantPolicy Policy() => grants.ResolvePolicy("spoke-garrio", "garrio/history-key", "spoke-garrio");
+
+        grants.SetGrant("spoke-garrio", "garrio/*", GrantPolicy.Silent);
+        await Revoke("garrio/history-key");
+        Assert.Equal(GrantPolicy.AskOnce, Policy());
+
+        grants.SetGrant("spoke-garrio", "garrio/history-key", GrantPolicy.WindowsHello);
+        await Revoke("garrio/history-key");
+        Assert.Equal(GrantPolicy.WindowsHello, Policy());
+
+        grants.SetGrant("spoke-garrio", "garrio/history-key", GrantPolicy.Silent);
+        await Revoke("garrio/*");
+        Assert.Equal(GrantPolicy.AskOnce, Policy());
+    }
+
+    [Fact]
+    public async Task BlockSetWhileThePromptIsOpen_WinsOverAlwaysAllow()
+    {
+        var prompter = new StubPrompter(ApprovalDecision.AlwaysAllow);
+        (EgoService service, VaultStore vault, GrantStore grants) = CreateService(prompter);
+        vault.Set("garrio/history-key", "Key", "v"u8, "utf8", "spoke-garrio", "personal");
+        prompter.WhileOpen = () => grants.SetGrant("spoke-garrio", "garrio/history-key", GrantPolicy.Deny);
+
+        var ex = await Assert.ThrowsAsync<EgoException>(() =>
+            service.SecretGetAsync("spoke-garrio", new SecretGetRequest(FreshMeta(), "garrio/history-key")));
+        Assert.Equal(EgoErrorCode.Denied, ex.ErrorCode);
+        Assert.Equal(GrantPolicy.Deny, grants.ResolvePolicy("spoke-garrio", "garrio/history-key", "spoke-garrio"));
+    }
+
+    [Fact]
+    public async Task LooseningAWindowsHelloRule_NeedsWindowsHello()
+    {
+        var consent = new StubConsentVerifier(available: true, result: false);
+        (EgoService service, _, GrantStore grants) = CreateService(new StubPrompter(ApprovalDecision.Deny), consent);
+        grants.SetGrant("spoke-garrio", "garrio/*", GrantPolicy.WindowsHello);
+        Task Set(GrantPolicy policy) => service.GrantSetAsync(EgoConstants.RodaShellCallerId,
+            new GrantSetRequest(FreshMeta(), "spoke-garrio", "garrio/history-key", policy));
+
+        Assert.Equal(EgoErrorCode.HelloFailed, (await Assert.ThrowsAsync<EgoException>(() => Set(GrantPolicy.Silent))).ErrorCode);
+        await Set(GrantPolicy.Deny);
+        consent.Result = true;
+        await Set(GrantPolicy.Silent);
+        Assert.Equal(GrantPolicy.Silent, grants.ResolvePolicy("spoke-garrio", "garrio/history-key", "spoke-garrio"));
+    }
+
+    [Fact]
+    public async Task Spoke_CannotCreateSecretsInAnotherSpokesNamespace()
+    {
+        (EgoService service, VaultStore vault, _) = CreateService(new StubPrompter(ApprovalDecision.Deny));
+        Task Create(string caller, string id) => service.SecretSetAsync(caller, new SecretSetRequest(FreshMeta(), id, "l", "v"));
+
+        var ex = await Assert.ThrowsAsync<EgoException>(() => Create("spoke-quaero", "garrio/history-key"));
+        Assert.Equal(EgoErrorCode.NamespaceForbidden, ex.ErrorCode);
+        Assert.Null(vault.TryGetMetadata("garrio/history-key"));
+        await Create("spoke-quaero", "quaero/connection/a");
+        await Create("spoke-quadrum", "machines/a");
+    }
+
+    [Fact]
+    public void Migration_RetryAfterAFailedWrite_OnlyReportsWhatIsOnDisk()
+    {
+        (EgoService service, VaultStore vault, _) = CreateService(new StubPrompter(ApprovalDecision.Deny));
+        vault.Seal();
+        MigrateBatchResult Migrate(string value) => service.MigrateBatch(EgoConstants.RodaShellCallerId, new MigrateBatchRequest(FreshMeta(),
+            [new MigrateItem("garrio/history-key", "Key", value, "utf8", "spoke-garrio", "windows-credential-manager")]));
+
+        using (new FileStream(Path.Combine(_tempDir, "vault.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.ThrowsAny<Exception>(() => Migrate("the key"));
+
+        Assert.Single(Migrate("the key").Migrated);
+        Assert.Single(Migrate("the key").Migrated);
+        Assert.Single(Migrate("another key").SkippedExisting);
+        Assert.Equal("the key"u8.ToArray(), vault.ReadFromDisk("garrio/history-key"));
+    }
+
+    private (EgoService Service, VaultStore Vault, GrantStore Grants) CreateService(IApprovalPrompter prompter, IConsentVerifier? consent = null)
+    {
+        var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"));
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"), TestKey, adoptUnsealed: true);
+        var audit = new AuditLog(Path.Combine(_tempDir, "audit.jsonl"), TestKey, adoptUnsealed: true);
+        return (new EgoService(vault, grants, new ReplayGuard(), audit, consent ?? new StubConsentVerifier(available: false, result: false),
+            prompter, new RecordingNotificationSink()), vault, grants);
+    }
+
     private sealed class StubConsentVerifier(bool available, bool result) : IConsentVerifier
     {
         public bool Result { get; set; } = result;
@@ -128,8 +269,13 @@ public sealed class SecurityAndPolicyTests : IDisposable
 
     private sealed class StubPrompter(ApprovalDecision decision) : IApprovalPrompter
     {
-        public Task<ApprovalDecision> PromptAsync(string callerId, string secretId, string label, string? reason, CancellationToken ct = default) =>
-            Task.FromResult(decision);
+        public Action? WhileOpen { get; set; }
+
+        public Task<ApprovalDecision> PromptAsync(string callerId, string secretId, string label, string? reason, CancellationToken ct = default)
+        {
+            WhileOpen?.Invoke();
+            return Task.FromResult(decision);
+        }
     }
 
     private sealed class RecordingNotificationSink : IGrantNotificationSink

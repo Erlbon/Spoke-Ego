@@ -7,6 +7,7 @@ namespace Spoke.Ego.Tests;
 public sealed class PipeIntegrationTests : IDisposable
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), "ego-pipe-" + Guid.NewGuid().ToString("N"));
+    private static readonly byte[] TestKey = new byte[32];
 
     public PipeIntegrationTests() => Directory.CreateDirectory(_tempDir);
 
@@ -28,9 +29,9 @@ public sealed class PipeIntegrationTests : IDisposable
         ]);
 
         var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"), new DpapiMasterKeyProtector());
-        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"));
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"), TestKey, adoptUnsealed: true);
         var replay = new ReplayGuard();
-        var audit = new AuditLog(Path.Combine(_tempDir, "audit.jsonl"));
+        var audit = new AuditLog(Path.Combine(_tempDir, "audit.jsonl"), TestKey, adoptUnsealed: true);
         var consent = new AlwaysAllowConsent();
         var prompter = new AlwaysAllowPrompter();
 
@@ -86,10 +87,10 @@ public sealed class PipeIntegrationTests : IDisposable
         ]);
 
         var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"), new DpapiMasterKeyProtector());
-        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"));
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"), TestKey, adoptUnsealed: true);
         EgoService? service = null;
         await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
-        service = new EgoService(vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit.jsonl")),
+        service = new EgoService(vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit.jsonl"), TestKey, adoptUnsealed: true),
             new AlwaysAllowConsent(), new AlwaysAllowPrompter(), server);
         server.Start();
 
@@ -110,14 +111,14 @@ public sealed class PipeIntegrationTests : IDisposable
         string pipeName = "Roda.Ego.Prompt." + Guid.NewGuid().ToString("N");
         int connectCount = 0;
         var verifier = new SequenceCallerVerifier(() =>
-            Interlocked.Increment(ref connectCount) == 1 ? EgoConstants.RodaShellCallerId : "spoke-garrio");
+            Interlocked.Increment(ref connectCount) <= 2 ? EgoConstants.RodaShellCallerId : "spoke-garrio");
 
         var vault = new VaultStore(Path.Combine(_tempDir, "vault-prompt.json"), new DpapiMasterKeyProtector());
-        var grants = new GrantStore(Path.Combine(_tempDir, "grants-prompt.json"));
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants-prompt.json"), TestKey, adoptUnsealed: true);
         EgoService? service = null;
         await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
         service = new EgoService(
-            vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-prompt.jsonl")),
+            vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-prompt.jsonl"), TestKey, adoptUnsealed: true),
             new AlwaysAllowConsent(), server, server);
         server.Start();
 
@@ -133,6 +134,9 @@ public sealed class PipeIntegrationTests : IDisposable
 
         // Ensure shell connection is registered on server before Spoke connects
         Assert.Equal(EgoConstants.RodaShellCallerId, (await shell.PingAsync()).CallerId);
+        // A Roda panel that cannot ask the person must not swallow the prompt
+        await using EgoClient panel = await EgoClient.ConnectAsync(pipeName);
+        await panel.PingAsync();
         await shell.SetSecretAsync("garrio/history-key", "Chat history key", "super-secret", ownerCaller: "spoke-garrio");
 
         await using EgoClient garrio = await EgoClient.ConnectAsync(pipeName);
@@ -144,6 +148,14 @@ public sealed class PipeIntegrationTests : IDisposable
         SecretGetResult second = await garrio.GetSecretAsync("garrio/history-key", "Open archive again");
         Assert.Equal("super-secret", second.Value);
         Assert.Equal(1, promptCalls);
+
+        // The client reports a denial as Ego's own error, although StreamJsonRpc uses the same code
+        var denied = await Assert.ThrowsAsync<EgoException>(() => garrio.ListGrantsAsync());
+        Assert.Equal(EgoErrorCode.Denied, denied.ErrorCode);
+
+        // A second daemon must not share the pipe
+        await using var secondServer = new EgoPipeServer(pipeName, verifier, () => service!);
+        Assert.ThrowsAny<Exception>(secondServer.Start);
     }
 
     [Fact]
@@ -155,11 +167,11 @@ public sealed class PipeIntegrationTests : IDisposable
 
         var verifier = WindowsCallerVerifier.FromManifestFile(manifestPath);
         var vault = new VaultStore(Path.Combine(_tempDir, "vault-reload.json"), new DpapiMasterKeyProtector());
-        var grants = new GrantStore(Path.Combine(_tempDir, "grants-reload.json"));
+        var grants = new GrantStore(Path.Combine(_tempDir, "grants-reload.json"), TestKey, adoptUnsealed: true);
         EgoService? service = null;
         await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
         service = new EgoService(
-            vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-reload.jsonl")),
+            vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-reload.jsonl"), TestKey, adoptUnsealed: true),
             new AlwaysAllowConsent(), server, server);
         server.Start();
 
@@ -182,11 +194,17 @@ public sealed class PipeIntegrationTests : IDisposable
         await using EgoClient allowed = await EgoClient.ConnectAsync(pipeName);
         PingResult ping = await allowed.PingAsync();
         Assert.Equal(EgoConstants.RodaShellCallerId, ping.CallerId);
+
+        // An open connection loses its access when the caller is taken off the list, and a broken list trusts nobody
+        File.WriteAllText(manifestPath, "[ broken");
+        File.SetLastWriteTimeUtc(manifestPath, DateTime.UtcNow.AddSeconds(4));
+        var untrusted = await Assert.ThrowsAsync<EgoException>(() => allowed.PingAsync());
+        Assert.Equal(EgoErrorCode.CallerUntrusted, untrusted.ErrorCode);
     }
 
     private sealed class SequenceCallerVerifier(Func<string> nextCaller) : ICallerVerifier
     {
-        public string VerifyClient(System.IO.Pipes.NamedPipeServerStream pipe) => nextCaller();
+        public VerifiedCaller VerifyClient(System.IO.Pipes.NamedPipeServerStream pipe) => new(nextCaller(), () => true);
     }
 
     private sealed class AlwaysAllowConsent : IConsentVerifier

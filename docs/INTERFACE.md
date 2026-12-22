@@ -19,7 +19,7 @@ Licence: Apache License 2.0 (`3857A`)
 ## 2. Caller Identity and Request Envelope
 
 ### Connection authentication (`3852A`)
-When a client connects, `ego-daemon.exe` resolves the client's identity from the OS pipe handle (`GetNamedPipeClientProcessId` → `QueryFullProcessImageName` → SHA-256 hash) and maps it to a known `caller_id` (e.g. `roda-shell`, `spoke-garrio`, `spoke-quaero`, `spoke-quadrum`). Unknown or modified binaries are rejected with `EGO_CALLER_UNTRUSTED` before any secret RPC executes.
+When a client connects, `ego-daemon.exe` resolves the client's identity from the OS pipe handle (`GetNamedPipeClientProcessId` → `QueryFullProcessImageName` → SHA-256 hash) and maps it to a known `caller_id` (e.g. `roda-shell`, `spoke-garrio`, `spoke-quaero`, `spoke-quadrum`). Unknown or modified binaries are rejected before any RPC executes: the daemon closes the pipe. A caller taken off the list while connected gets `EGO_CALLER_UNTRUSTED` on its next request.
 
 ### Replay protection
 Every request `params` object must include a `meta` block:
@@ -102,7 +102,7 @@ Allowed for any verified caller.
 ### 4.2 Secrets
 
 #### `secret.set`
-Creates or updates a secret. Caller must own the target namespace (or be `roda-shell` acting on behalf of the user in Settings).
+Creates or updates a secret. Caller must own the target namespace (`spoke-<namespace>`; `spoke-quadrum` also owns `machines`), or already own the secret (or be `roda-shell` acting on behalf of the user in Settings).
 - **Params:**
   ```json
   {
@@ -154,7 +154,7 @@ Lists secret metadata (never values). Callers see only secrets in namespaces the
 - **Result:** `{ "items": [ { ...SecretMetadata... } ] }`
 
 #### `secret.migrate_batch` (`3855A`, `3858A`)
-Restricted to `roda-shell`. Atomically imports interim Windows Credential Manager secrets into Ego, verifies each written secret by decrypting and comparing hashes before returning success, and creates a `Silent` grant for the specified `owner_caller` so existing users are not nagged.
+Restricted to `roda-shell`. Imports interim Windows Credential Manager secrets into Ego one by one, verifies each written secret by decrypting it from the vault file before returning success, and creates a `Silent` grant for the specified `owner_caller` so existing users are not nagged.
 - **Params:**
   ```json
   {
@@ -172,7 +172,7 @@ Restricted to `roda-shell`. Atomically imports interim Windows Credential Manage
   }
   ```
 - **Result:** `{ "migrated": ["garrio/history-key"], "skipped_existing": [] }`  
-  *Rule:* `roda-shell` deletes each legacy Credential Manager entry **only** if its `secret_id` appears in `migrated`.
+  *Rule:* `roda-shell` deletes each legacy Credential Manager entry **only** if its `secret_id` appears in `migrated`. An item Ego already holds with the same value counts as `migrated`, so an interrupted batch can be repeated; with another value it is in `skipped_existing`.
 
 ### 4.3 Grants (Restricted to `roda-shell` / Ego UI)
 
@@ -183,9 +183,10 @@ Restricted to `roda-shell`. Atomically imports interim Windows Credential Manage
 #### `grant.set`
 - **Params:** `{ "meta": { ... }, "caller_id": "spoke-garrio", "scope": "garrio/history-key", "policy": "WindowsHello" }`
 - **Result:** `{ "grant_id": "...", "policy": "WindowsHello" }`
+- `WindowsHello` can only be set on a PC where Windows Hello is available. A looser policy for a scope where any caller needs Windows Hello asks for Windows Hello first (`EGO_HELLO_FAILED` otherwise).
 
 #### `grant.revoke`
-Removes or denies a grant and immediately pushes `grant.revoked` to any connected client matching `caller_id`.
+Takes back standing permission: afterwards the owner is asked again and other callers are denied. Revoking never loosens access: `AskEveryTime`, `WindowsHello` and `Deny` rules stay if removing them would. Immediately pushes `grant.revoked` to any connected client matching `caller_id`.
 - **Params:** `{ "meta": { ... }, "caller_id": "spoke-garrio", "scope": "garrio/history-key" }`
 - **Result:** `{ "revoked": true, "notified_connections": 1 }`
 
@@ -196,7 +197,7 @@ Removes or denies a grant and immediately pushes `grant.revoked` to any connecte
 - **Result:** `{ "entries": [ { "seq": 42, "ts": "...", "caller_id": "spoke-garrio", "action": "secret.get", "secret_id": "garrio/history-key", "outcome": "allowed", "policy": "Silent", "prev_hash": "...", "entry_hash": "..." } ] }`
 
 #### `audit.verify`
-Verifies the full SHA-256 hash chain from entry 1 to head.
+Verifies the full hash chain from entry 1 to the sealed head, so a cut-off end or a deleted log is reported as well.
 - **Params:** `{ "meta": { ... } }`
 - **Result:** `{ "valid": true, "entries_checked": 42, "first_broken_seq": null }`
 
@@ -237,7 +238,7 @@ Sent to subscribed/owning callers when a secret is created, updated, or deleted 
 ```
 
 ### `approval.prompt` (Daemon → `roda-shell` RPC Request)
-Sent with an `id` to the connected `roda-shell` client when a caller requests a secret whose grant policy is `AskOnce` or `AskEveryTime` (`3858A`, `3862A`). Fails closed (`Deny`) if `roda-shell` is not connected, and returns `EGO_PROMPT_TIMEOUT` if the user does not answer within 60 seconds.
+Sent with an `id` to the connected `roda-shell` client when a caller requests a secret whose grant policy is `AskOnce` or `AskEveryTime` (`3858A`, `3862A`). With several `roda-shell` connections the oldest is asked first; one that answers `-32601` (method not found) is skipped. A block set while the question is open wins over the answer. Fails closed (`Deny`) if no `roda-shell` connection can ask, and returns `EGO_PROMPT_TIMEOUT` if the user does not answer within 60 seconds.
 - **Params:** `{ "caller_id": "spoke-garrio", "secret_id": "garrio/history-key", "label": "Chat history key", "reason": "Open chat history archive" }`
 - **Result:** `{ "decision": "AllowOnce" | "AlwaysAllow" | "RequireWindowsHello" | "Deny" }`
 

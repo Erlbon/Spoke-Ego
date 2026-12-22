@@ -12,7 +12,7 @@ public sealed partial class ReplayGuard
     private readonly TimeProvider _time;
     private readonly TimeSpan _window;
 
-    [GeneratedRegex("^[0-9a-f]{32}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[0-9a-f]{32}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex NoncePattern();
 
     public ReplayGuard(TimeProvider? time = null, TimeSpan? window = null)

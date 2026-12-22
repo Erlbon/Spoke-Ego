@@ -17,16 +17,21 @@ for (int i = 0; i < args.Length; i++)
 manifestPath ??= Path.Combine(dataDir, "callers.json");
 Directory.CreateDirectory(dataDir);
 
-var vault = new VaultStore(Path.Combine(dataDir, "vault.json"));
-var grants = new GrantStore(Path.Combine(dataDir, "grants.json"));
-var replay = new ReplayGuard();
-var audit = new AuditLog(Path.Combine(dataDir, "audit.jsonl"));
-var consent = new WindowsHelloConsentVerifier();
-var verifier = WindowsCallerVerifier.FromManifestFile(manifestPath);
+// Two daemons on one vault would overwrite each other's secrets. Held until the process ends.
+using FileStream dataLock = File.Open(Path.Combine(dataDir, "daemon.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
-EgoService? service = null;
-await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
-service = new EgoService(vault, grants, replay, audit, consent, server, server);
+// The pipe is claimed before any file is read or upgraded, so a daemon from before the lock keeps its files to itself.
+var ready = new TaskCompletionSource<EgoService>();
+await using var server = new EgoPipeServer(pipeName, WindowsCallerVerifier.FromManifestFile(manifestPath), () => ready.Task.GetAwaiter().GetResult());
+server.Start();
+
+var vault = new VaultStore(Path.Combine(dataDir, "vault.json"));
+var grants = new GrantStore(Path.Combine(dataDir, "grants.json"), vault.DeriveKey("grants"), adoptUnsealed: !vault.IsSealed);
+var audit = new AuditLog(Path.Combine(dataDir, "audit.jsonl"), vault.DeriveKey("audit"), adoptUnsealed: !vault.IsSealed);
+vault.Seal();
+if (grants.WasReset)
+    audit.Append("ego-daemon", "grant.reset", "*", "damaged_or_missing", "none");
+ready.SetResult(new EgoService(vault, grants, new ReplayGuard(), audit, new WindowsHelloConsentVerifier(), server, server));
 
 using var shutdown = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -35,7 +40,6 @@ Console.CancelKeyPress += (_, e) =>
     shutdown.Cancel();
 };
 
-server.Start();
 Console.WriteLine($"ego-daemon listening on \\\\.\\pipe\\{pipeName}");
 
 try
