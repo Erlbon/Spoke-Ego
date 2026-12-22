@@ -1,8 +1,11 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 using Spoke.Ego.Core;
 using StreamJsonRpc;
 
@@ -47,8 +50,9 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
         if (_cts is not null)
             throw new InvalidOperationException("Server is already running.");
 
+        // Fails when another daemon, or another program, already has the pipe name.
+        NamedPipeServerStream firstPipe = CreateSecurePipeStream(_pipeName, isFirst: true);
         _cts = new CancellationTokenSource();
-        NamedPipeServerStream firstPipe = CreateSecurePipeStream(_pipeName);
         _acceptLoop = Task.Run(() => AcceptLoopAsync(firstPipe, _cts.Token));
     }
 
@@ -56,7 +60,7 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
     {
         while (!ct.IsCancellationRequested)
         {
-            NamedPipeServerStream pipe = pendingPipe ?? CreateSecurePipeStream(_pipeName);
+            NamedPipeServerStream pipe = pendingPipe ?? CreateSecurePipeStream(_pipeName, isFirst: false);
             pendingPipe = null;
             try
             {
@@ -83,12 +87,22 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
         JsonRpc? rpc = null;
         try
         {
-            string callerId = _callerVerifier.VerifyClient(pipe);
+            VerifiedCaller caller;
+            try
+            {
+                caller = _callerVerifier.VerifyClient(pipe);
+            }
+            catch (EgoException ex)
+            {
+                _serviceFactory().RecordRejectedCaller(ex.Message);
+                throw;
+            }
+
             var formatter = new SystemTextJsonFormatter();
             var handler = new HeaderDelimitedMessageHandler(pipe, pipe, formatter);
-            rpc = new JsonRpc(handler, new EgoRpcTarget(_serviceFactory(), callerId));
+            rpc = new JsonRpc(handler, new EgoRpcTarget(_serviceFactory(), caller));
 
-            var connection = new ClientConnection(connId, callerId, rpc);
+            var connection = new ClientConnection(_time.GetTimestamp(), caller, rpc);
             _connections[connId] = connection;
 
             rpc.StartListening();
@@ -116,7 +130,7 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
 
         foreach (ClientConnection conn in _connections.Values)
         {
-            if (callerId is not null && !string.Equals(conn.CallerId, callerId, StringComparison.Ordinal))
+            if (callerId is not null && !string.Equals(conn.Caller.CallerId, callerId, StringComparison.Ordinal))
                 continue;
 
             try
@@ -139,8 +153,8 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
 
         foreach (ClientConnection conn in _connections.Values)
         {
-            if (!string.Equals(conn.CallerId, ownerCaller, StringComparison.Ordinal) &&
-                !string.Equals(conn.CallerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal))
+            if (!string.Equals(conn.Caller.CallerId, ownerCaller, StringComparison.Ordinal) &&
+                !string.Equals(conn.Caller.CallerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal))
                 continue;
 
             try
@@ -161,33 +175,41 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
         string? reason,
         CancellationToken ct = default)
     {
-        ClientConnection? shell = _connections.Values.FirstOrDefault(
-            c => string.Equals(c.CallerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal));
-        if (shell is null)
-            return ApprovalDecision.Deny;
+        // Oldest first: Roda's main connection opens before the short-lived ones of its panels.
+        ClientConnection[] shells = _connections.Values
+            .Where(c => string.Equals(c.Caller.CallerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal) && c.Caller.IsStillTrusted())
+            .OrderBy(c => c.ConnectedAt)
+            .ToArray();
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(60));
 
-        try
+        var req = new ApprovalPromptRequest(callerId, secretId, label, reason);
+        foreach (ClientConnection shell in shells)
         {
-            var req = new ApprovalPromptRequest(callerId, secretId, label, reason);
-            ApprovalPromptResponse? res = await shell.Rpc.InvokeWithParameterObjectAsync<ApprovalPromptResponse>(
-                "approval.prompt", req, timeoutCts.Token).ConfigureAwait(false);
+            try
+            {
+                ApprovalPromptResponse res = await shell.Rpc.InvokeWithParameterObjectAsync<ApprovalPromptResponse>(
+                    "approval.prompt", req, timeoutCts.Token).ConfigureAwait(false);
+                return Enum.GetNames<ApprovalDecision>().Contains(res.Decision)
+                    ? Enum.Parse<ApprovalDecision>(res.Decision)
+                    : ApprovalDecision.Deny;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new EgoException(EgoErrorCode.PromptTimeout, "Approval prompt timed out with no user response.");
+            }
+            catch (Exception ex) when (ex is RemoteMethodNotFoundException or ConnectionLostException or ObjectDisposedException)
+            {
+                // This connection cannot ask the person: try the next one.
+            }
+            catch
+            {
+                return ApprovalDecision.Deny;
+            }
+        }
 
-            if (res is not null && Enum.TryParse<ApprovalDecision>(res.Decision, ignoreCase: true, out ApprovalDecision parsed))
-                return parsed;
-
-            return ApprovalDecision.Deny;
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new EgoException(EgoErrorCode.PromptTimeout, "Approval prompt timed out with no user response.");
-        }
-        catch
-        {
-            return ApprovalDecision.Deny;
-        }
+        return ApprovalDecision.Deny;
     }
 
     private sealed record ApprovalPromptRequest(
@@ -199,28 +221,61 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
     private sealed record ApprovalPromptResponse(
         [property: JsonPropertyName("decision")] string Decision);
 
-    private static NamedPipeServerStream CreateSecurePipeStream(string pipeName)
+    // Created through the Windows API because .NET cannot set PIPE_REJECT_REMOTE_CLIENTS. A deny rule for network logons
+    // is not enough: an SMB connection from this PC to itself keeps the user's own logon.
+    private static NamedPipeServerStream CreateSecurePipeStream(string pipeName, bool isFirst)
     {
         var security = new PipeSecurity();
-        SecurityIdentifier? userSid = WindowsIdentity.GetCurrent().User;
-        if (userSid is not null)
-        {
-            security.AddAccessRule(new PipeAccessRule(
-                userSid,
-                PipeAccessRights.FullControl,
-                AccessControlType.Allow));
-        }
+        security.AddAccessRule(new PipeAccessRule(
+            WindowsIdentity.GetCurrent().User!,
+            PipeAccessRights.FullControl,
+            AccessControlType.Allow));
 
-        return NamedPipeServerStreamAcl.Create(
-            pipeName,
-            PipeDirection.InOut,
-            NamedPipeServerStream.MaxAllowedServerInstances,
-            PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous,
-            inBufferSize: 65536,
-            outBufferSize: 65536,
-            security);
+        GCHandle descriptor = GCHandle.Alloc(security.GetSecurityDescriptorBinaryForm(), GCHandleType.Pinned);
+        try
+        {
+            var attributes = new SecurityAttributes
+            {
+                Length = Marshal.SizeOf<SecurityAttributes>(),
+                SecurityDescriptor = descriptor.AddrOfPinnedObject()
+            };
+            SafePipeHandle handle = CreateNamedPipeW(
+                @"\\.\pipe\" + pipeName,
+                PipeAccessDuplex | FileFlagOverlapped | (isFirst ? FileFlagFirstPipeInstance : 0),
+                PipeRejectRemoteClients,
+                PipeUnlimitedInstances,
+                65536,
+                65536,
+                0,
+                ref attributes);
+            if (handle.IsInvalid)
+                throw new IOException($"Could not create pipe '{pipeName}'.", new Win32Exception());
+
+            return new NamedPipeServerStream(PipeDirection.InOut, isAsync: true, isConnected: false, handle);
+        }
+        finally
+        {
+            descriptor.Free();
+        }
     }
+
+    private const uint PipeAccessDuplex = 0x3;
+    private const uint FileFlagOverlapped = 0x40000000;
+    private const uint FileFlagFirstPipeInstance = 0x00080000;
+    private const uint PipeRejectRemoteClients = 0x8;
+    private const uint PipeUnlimitedInstances = 255;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Length;
+        public IntPtr SecurityDescriptor;
+        public int InheritHandle;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafePipeHandle CreateNamedPipeW(
+        string name, uint openMode, uint pipeMode, uint maxInstances, uint outBufferSize, uint inBufferSize, uint defaultTimeout, ref SecurityAttributes attributes);
 
     public async ValueTask DisposeAsync()
     {
@@ -240,5 +295,5 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
         _connections.Clear();
     }
 
-    private sealed record ClientConnection(Guid Id, string CallerId, JsonRpc Rpc);
+    private sealed record ClientConnection(long ConnectedAt, VerifiedCaller Caller, JsonRpc Rpc);
 }

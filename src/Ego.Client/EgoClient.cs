@@ -4,6 +4,7 @@ using System.Security.Principal;
 using System.Text.Json.Serialization;
 using Spoke.Ego.Core;
 using StreamJsonRpc;
+using StreamJsonRpc.Protocol;
 
 namespace Spoke.Ego.Client;
 
@@ -76,6 +77,7 @@ public sealed class EgoClient : IAsyncDisposable
         }
         catch (TimeoutException) { return null; }
         catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     public Task<PingResult> PingAsync(CancellationToken ct = default) =>
@@ -129,9 +131,10 @@ public sealed class EgoClient : IAsyncDisposable
         {
             return await _rpc.InvokeWithParameterObjectAsync<T>(method, argument, ct).ConfigureAwait(false);
         }
-        catch (RemoteInvocationException ex) when (Enum.IsDefined(typeof(EgoErrorCode), ex.ErrorCode))
+        // StreamJsonRpc gives some of Ego's codes (-32003, -32602) a meaning and an exception type of its own.
+        catch (RemoteRpcException ex) when (ex.ErrorCode is { } code && Enum.IsDefined((EgoErrorCode)code))
         {
-            throw new EgoException((EgoErrorCode)ex.ErrorCode, ex.Message);
+            throw new EgoException((EgoErrorCode)code, ex.Message);
         }
     }
 
@@ -161,7 +164,7 @@ public sealed class EgoClient : IAsyncDisposable
         public async Task<ApprovalPromptResponse> OnApprovalPromptAsync(ApprovalPromptRequest request)
         {
             if (owner.ApprovalPromptHandler is null)
-                return new ApprovalPromptResponse(ApprovalDecision.Deny.ToString());
+                throw new LocalRpcException("This connection cannot ask the person.") { ErrorCode = (int)JsonRpcErrorCode.MethodNotFound };
 
             ApprovalDecision decision = await owner.ApprovalPromptHandler(
                 request.CallerId, request.SecretId, request.Label, request.Reason).ConfigureAwait(false);

@@ -13,7 +13,7 @@ public static class EgoConstants
 
 public static partial class SecretIdValidator
 {
-    [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,31}(/[a-z0-9._-]+)+$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,31}(/[a-z0-9._-]+)+\\z", RegexOptions.CultureInvariant)]
     private static partial Regex SecretIdPattern();
 
     public static void Validate(string secretId)
@@ -52,7 +52,8 @@ public static partial class SecretIdValidator
     }
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter))]
+/// <summary>Ordered from loosest to strictest. Unknown names and numbers are rejected when read from JSON.</summary>
+[JsonConverter(typeof(GrantPolicyConverter))]
 public enum GrantPolicy
 {
     Silent,
@@ -61,6 +62,8 @@ public enum GrantPolicy
     WindowsHello,
     Deny
 }
+
+internal sealed class GrantPolicyConverter() : JsonStringEnumConverter<GrantPolicy>(namingPolicy: null, allowIntegerValues: false);
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ApprovalDecision
@@ -116,7 +119,7 @@ public sealed record GrantRecord(
     [property: JsonPropertyName("grant_id")] string GrantId,
     [property: JsonPropertyName("caller_id")] string CallerId,
     [property: JsonPropertyName("scope")] string Scope,
-    [property: JsonPropertyName("policy")] GrantPolicy Policy,
+    [property: JsonPropertyName("policy"), JsonRequired] GrantPolicy Policy,
     [property: JsonPropertyName("updated_utc")] DateTimeOffset UpdatedUtc);
 
 public sealed record AuditEntry(
@@ -213,7 +216,7 @@ public sealed record GrantSetRequest(
     [property: JsonPropertyName("meta")] RequestMeta Meta,
     [property: JsonPropertyName("caller_id")] string CallerId,
     [property: JsonPropertyName("scope")] string Scope,
-    [property: JsonPropertyName("policy")] GrantPolicy Policy);
+    [property: JsonPropertyName("policy"), JsonRequired] GrantPolicy Policy);
 
 public sealed record GrantRevokeRequest(
     [property: JsonPropertyName("meta")] RequestMeta Meta,

@@ -10,11 +10,13 @@ public sealed class EgoRpcTarget
 {
     private readonly EgoService _service;
     private readonly string _callerId;
+    private readonly Func<bool> _isStillTrusted;
 
-    public EgoRpcTarget(EgoService service, string callerId)
+    public EgoRpcTarget(EgoService service, VerifiedCaller caller)
     {
         _service = service;
-        _callerId = callerId;
+        _callerId = caller.CallerId;
+        _isStillTrusted = caller.IsStillTrusted;
     }
 
     [JsonRpcMethod("ego.ping", UseSingleObjectParameterDeserialization = true)]
@@ -50,8 +52,8 @@ public sealed class EgoRpcTarget
         ExecuteAsync(() => Task.FromResult(_service.GrantList(_callerId, request)));
 
     [JsonRpcMethod("grant.set", UseSingleObjectParameterDeserialization = true)]
-    public Task<GrantRecord> GrantSetAsync(GrantSetRequest request) =>
-        ExecuteAsync(() => Task.FromResult(_service.GrantSet(_callerId, request)));
+    public Task<GrantRecord> GrantSetAsync(GrantSetRequest request, CancellationToken ct) =>
+        ExecuteAsync(() => _service.GrantSetAsync(_callerId, request, ct));
 
     [JsonRpcMethod("grant.revoke", UseSingleObjectParameterDeserialization = true)]
     public Task<GrantRevokeResult> GrantRevokeAsync(GrantRevokeRequest request, CancellationToken ct) =>
@@ -65,10 +67,13 @@ public sealed class EgoRpcTarget
     public Task<AuditVerifyResult> AuditVerifyAsync(MetaOnlyRequest request) =>
         ExecuteAsync(() => Task.FromResult(_service.AuditVerify(_callerId, request)));
 
-    private static async Task<T> ExecuteAsync<T>(Func<Task<T>> action)
+    private async Task<T> ExecuteAsync<T>(Func<Task<T>> action)
     {
         try
         {
+            if (!_isStillTrusted())
+                throw new EgoException(EgoErrorCode.CallerUntrusted, $"Caller '{_callerId}' is no longer trusted.");
+
             return await action().ConfigureAwait(false);
         }
         catch (EgoException ex)

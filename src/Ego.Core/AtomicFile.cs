@@ -21,13 +21,34 @@ internal static class AtomicFile
             }
 
             ApplyCurrentUserOnlyAcl(tmp);
-            File.Move(tmp, path, overwrite: true);
+            MoveOver(tmp, path);
         }
         finally
         {
             if (File.Exists(tmp))
             {
                 try { File.Delete(tmp); } catch { /* best-effort cleanup */ }
+            }
+        }
+    }
+
+    /// <summary>Copies the file next to itself as "name.suffix.ext".</summary>
+    public static void KeepCopy(string path, string suffix) =>
+        File.Copy(path, Path.ChangeExtension(path, suffix + Path.GetExtension(path)), overwrite: true);
+
+    // A backup or antivirus program that has the target open blocks the replace for a moment.
+    private static void MoveOver(string source, string target)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(source, target, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < 5 && ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(50);
             }
         }
     }

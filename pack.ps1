@@ -2,6 +2,9 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
+# The build stamps the commit into the binaries, so that commit must hold exactly this code.
+if (git status --porcelain) { throw "Commit or remove your changes first: the release must match a commit." }
+
 $version = ([xml](Get-Content Directory.Build.props)).Project.PropertyGroup.Version
 $name = "Spoke-Ego-$version-win-x64"
 

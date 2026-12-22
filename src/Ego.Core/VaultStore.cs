@@ -11,10 +11,12 @@ namespace Spoke.Ego.Core;
 /// - Random 256-bit master key wraps each DEK with AES-256-GCM.
 /// - Master key protected at rest via IMasterKeyProtector (DPAPI CurrentUser).
 /// - Secret metadata is stored outside ciphertext so listing never decrypts secrets.
+/// - Format v2 seals all entries, metadata included, with an HMAC keyed from the master key. A v1 vault is upgraded by <see cref="Seal"/>.
 /// </summary>
 public sealed class VaultStore
 {
-    private const int VaultFormatVersion = 1;
+    public const int FormatVersion = 2;
+    private const int UnsealedFormatVersion = 1;
     private const int KeyBytes = 32;
     private const int NonceBytes = 12;
     private const int TagBytes = 16;
@@ -35,38 +37,75 @@ public sealed class VaultStore
         _vaultPath = vaultPath;
         _protector = protector ?? new DpapiMasterKeyProtector();
         _time = time ?? TimeProvider.System;
-        _state = LoadOrCreate();
+        _state = File.Exists(vaultPath) ? Load() : CreateNew();
+        IsSealed = File.Exists(vaultPath) && _state.FormatVersion == FormatVersion;
     }
 
-    private VaultFileModel LoadOrCreate()
-    {
-        if (File.Exists(_vaultPath))
-        {
-            byte[] raw = File.ReadAllBytes(_vaultPath);
-            VaultFileModel? loaded = JsonSerializer.Deserialize<VaultFileModel>(raw);
-            if (loaded is null || loaded.FormatVersion != VaultFormatVersion || string.IsNullOrEmpty(loaded.ProtectedMasterKeyBase64))
-                throw new InvalidDataException("Vault file is corrupt or has an unsupported format version.");
-            return loaded;
-        }
+    /// <summary>False for a new or v1 vault until its first write: only then may grants and audit log be adopted without a seal.</summary>
+    public bool IsSealed { get; private set; }
 
-        byte[] masterKey = RandomNumberGenerator.GetBytes(KeyBytes);
+    /// <summary>Writes a new or v1 vault to disk in the sealed format. Call once the grants and the audit log are sealed.</summary>
+    public void Seal()
+    {
+        lock (_lock)
+        {
+            if (!IsSealed)
+                Commit(_state.Entries);
+        }
+    }
+
+    public byte[] DeriveKey(string purpose)
+    {
+        lock (_lock)
+        {
+            return DeriveKey(_state, purpose);
+        }
+    }
+
+    private byte[] DeriveKey(VaultFileModel model, string purpose)
+    {
+        byte[] masterKey = UnprotectMasterKey(model);
         try
         {
-            byte[] protectedMasterKey = _protector.Protect(masterKey);
-            var created = new VaultFileModel
-            {
-                FormatVersion = VaultFormatVersion,
-                ProtectedMasterKeyBase64 = Convert.ToBase64String(protectedMasterKey),
-                Entries = new Dictionary<string, VaultEntryModel>(StringComparer.Ordinal)
-            };
-            Persist(created);
-            return created;
+            return HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, KeyBytes, info: Encoding.UTF8.GetBytes("Spoke-Ego." + purpose));
         }
         finally
         {
             CryptographicOperations.ZeroMemory(masterKey);
         }
     }
+
+    private VaultFileModel Load()
+    {
+        VaultFileModel? loaded = JsonSerializer.Deserialize<VaultFileModel>(File.ReadAllBytes(_vaultPath));
+        if (loaded is null || loaded.FormatVersion is not (UnsealedFormatVersion or FormatVersion) || string.IsNullOrEmpty(loaded.ProtectedMasterKeyBase64))
+            throw new InvalidDataException("Vault file is corrupt or has an unsupported format version.");
+
+        if (loaded.FormatVersion == FormatVersion &&
+            !CryptographicOperations.FixedTimeEquals(ComputeSeal(loaded), Convert.FromBase64String(loaded.SealBase64)))
+            throw new InvalidDataException("Vault file was changed outside Spoke-Ego. Restore vault.json from a backup.");
+        return loaded;
+    }
+
+    private VaultFileModel CreateNew()
+    {
+        byte[] masterKey = RandomNumberGenerator.GetBytes(KeyBytes);
+        try
+        {
+            return new VaultFileModel
+            {
+                FormatVersion = FormatVersion,
+                ProtectedMasterKeyBase64 = Convert.ToBase64String(_protector.Protect(masterKey))
+            };
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKey);
+        }
+    }
+
+    private byte[] ComputeSeal(VaultFileModel model) =>
+        HMACSHA256.HashData(DeriveKey(model, "vault-seal"), JsonSerializer.SerializeToUtf8Bytes(model.Entries));
 
     public SecretMetadata Set(
         string secretId,
@@ -109,13 +148,10 @@ public sealed class VaultStore
                 string.IsNullOrWhiteSpace(encoding) ? "utf8" : encoding);
 
             VaultEnvelopeModel envelope = EncryptEnvelope(secretId, ns, nextVersion, plaintext);
-            _state.Entries[secretId] = new VaultEntryModel
+            Commit(new Dictionary<string, VaultEntryModel>(_state.Entries, StringComparer.Ordinal)
             {
-                Metadata = metadata,
-                Envelope = envelope
-            };
-
-            Persist(_state);
+                [secretId] = new VaultEntryModel { Metadata = metadata, Envelope = envelope }
+            });
             return metadata;
         }
     }
@@ -125,12 +161,28 @@ public sealed class VaultStore
         SecretIdValidator.Validate(secretId);
         lock (_lock)
         {
-            if (!_state.Entries.TryGetValue(secretId, out VaultEntryModel? entry))
-                throw new EgoException(EgoErrorCode.NotFound, $"Secret '{secretId}' not found.");
-
-            byte[] plaintext = DecryptEnvelope(entry.Metadata.SecretId, entry.Metadata.Namespace, entry.Metadata.Version, entry.Envelope);
-            return (entry.Metadata, plaintext);
+            return Get(_state, secretId);
         }
+    }
+
+    /// <summary>Reads the secret from the vault file instead of memory, to prove that a write reached the disk.</summary>
+    public byte[] ReadFromDisk(string secretId)
+    {
+        SecretIdValidator.Validate(secretId);
+        lock (_lock)
+        {
+            return Get(Load(), secretId).Plaintext;
+        }
+    }
+
+    private (SecretMetadata Metadata, byte[] Plaintext) Get(VaultFileModel model, string secretId)
+    {
+        if (!model.Entries.TryGetValue(secretId, out VaultEntryModel? entry))
+            throw new EgoException(EgoErrorCode.NotFound, $"Secret '{secretId}' not found.");
+
+        // Bound to the requested ID, not the one the entry claims, so an entry moved under another ID fails.
+        byte[] plaintext = DecryptEnvelope(model, secretId, SecretIdValidator.GetNamespace(secretId), entry.Metadata.Version, entry.Envelope);
+        return (entry.Metadata, plaintext);
     }
 
     public SecretMetadata? TryGetMetadata(string secretId)
@@ -147,10 +199,11 @@ public sealed class VaultStore
         SecretIdValidator.Validate(secretId);
         lock (_lock)
         {
-            if (!_state.Entries.Remove(secretId))
+            var entries = new Dictionary<string, VaultEntryModel>(_state.Entries, StringComparer.Ordinal);
+            if (!entries.Remove(secretId))
                 return false;
 
-            Persist(_state);
+            Commit(entries);
             return true;
         }
     }
@@ -168,7 +221,7 @@ public sealed class VaultStore
 
     private VaultEnvelopeModel EncryptEnvelope(string secretId, string ns, int version, ReadOnlySpan<byte> plaintext)
     {
-        byte[] masterKey = _protector.Unprotect(Convert.FromBase64String(_state.ProtectedMasterKeyBase64));
+        byte[] masterKey = UnprotectMasterKey(_state);
         byte[] dek = RandomNumberGenerator.GetBytes(KeyBytes);
         try
         {
@@ -209,9 +262,9 @@ public sealed class VaultStore
         }
     }
 
-    private byte[] DecryptEnvelope(string secretId, string ns, int version, VaultEnvelopeModel envelope)
+    private byte[] DecryptEnvelope(VaultFileModel model, string secretId, string ns, int version, VaultEnvelopeModel envelope)
     {
-        byte[] masterKey = _protector.Unprotect(Convert.FromBase64String(_state.ProtectedMasterKeyBase64));
+        byte[] masterKey = UnprotectMasterKey(model);
         byte[] dek = new byte[KeyBytes];
         try
         {
@@ -246,15 +299,42 @@ public sealed class VaultStore
     }
 
     private static byte[] BuildDataAad(string secretId, string ns, int version) =>
-        Encoding.UTF8.GetBytes($"ego-v{VaultFormatVersion}|data|{secretId}|{ns}|{version}");
+        Encoding.UTF8.GetBytes($"ego-v1|data|{secretId}|{ns}|{version}");
 
     private static byte[] BuildWrapAad(string secretId, int version) =>
-        Encoding.UTF8.GetBytes($"ego-v{VaultFormatVersion}|wrap|{secretId}|{version}");
+        Encoding.UTF8.GetBytes($"ego-v1|wrap|{secretId}|{version}");
 
-    private void Persist(VaultFileModel model)
+    private byte[] UnprotectMasterKey(VaultFileModel model) =>
+        _protector.Unprotect(Convert.FromBase64String(model.ProtectedMasterKeyBase64), model.FormatVersion);
+
+    /// <summary>Writes the entries to disk first and only then uses them, so a failed write changes nothing.</summary>
+    private void Commit(Dictionary<string, VaultEntryModel> entries)
     {
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(model, JsonOptions);
-        AtomicFile.WriteAllBytesUserOnly(_vaultPath, json);
+        var next = new VaultFileModel
+        {
+            FormatVersion = FormatVersion,
+            ProtectedMasterKeyBase64 = _state.ProtectedMasterKeyBase64,
+            Entries = entries
+        };
+
+        if (_state.FormatVersion == UnsealedFormatVersion)
+        {
+            AtomicFile.KeepCopy(_vaultPath, "v1");
+            byte[] masterKey = UnprotectMasterKey(_state);
+            try
+            {
+                next.ProtectedMasterKeyBase64 = Convert.ToBase64String(_protector.Protect(masterKey));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(masterKey);
+            }
+        }
+
+        next.SealBase64 = Convert.ToBase64String(ComputeSeal(next));
+        AtomicFile.WriteAllBytesUserOnly(_vaultPath, JsonSerializer.SerializeToUtf8Bytes(next, JsonOptions));
+        _state = next;
+        IsSealed = true;
     }
 
     private sealed class VaultFileModel
@@ -267,6 +347,9 @@ public sealed class VaultStore
 
         [JsonPropertyName("entries")]
         public Dictionary<string, VaultEntryModel> Entries { get; set; } = new(StringComparer.Ordinal);
+
+        [JsonPropertyName("seal")]
+        public string SealBase64 { get; set; } = string.Empty;
     }
 
     private sealed class VaultEntryModel

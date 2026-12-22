@@ -18,6 +18,7 @@ public sealed class EgoService
     private readonly IApprovalPrompter _prompter;
     private readonly IGrantNotificationSink _notifications;
     private readonly string _daemonVersion;
+    private readonly Dictionary<string, long> _rejections = new(StringComparer.Ordinal);
 
     public EgoService(
         VaultStore vault,
@@ -59,6 +60,12 @@ public sealed class EgoService
         {
             _audit.Append(callerId, "secret.set", request.SecretId, "denied", "owner-mismatch");
             throw new EgoException(EgoErrorCode.NamespaceForbidden, $"Caller '{callerId}' cannot overwrite secret '{request.SecretId}'.");
+        }
+
+        if (existing is null && !isShell && !OwnsNamespace(callerId, SecretIdValidator.GetNamespace(request.SecretId)))
+        {
+            _audit.Append(callerId, "secret.set", request.SecretId, "denied", "namespace");
+            throw new EgoException(EgoErrorCode.NamespaceForbidden, $"Caller '{callerId}' cannot create secret '{request.SecretId}'.");
         }
 
         string ownerCaller = isShell && !string.IsNullOrWhiteSpace(request.OwnerCaller)
@@ -104,16 +111,19 @@ public sealed class EgoService
 
         GrantPolicy policy = _grants.ResolvePolicy(callerId, request.SecretId, meta.OwnerCaller);
 
+        bool helloPassed = false;
+
         switch (policy)
         {
+            default:
             case GrantPolicy.Deny:
                 _audit.Append(callerId, "secret.get", request.SecretId, "denied", policy.ToString());
                 throw new EgoException(EgoErrorCode.Denied, $"Caller '{callerId}' is denied access to '{request.SecretId}'.");
 
             case GrantPolicy.WindowsHello:
-                bool consented = await _consent.RequestConsentAsync(
+                helloPassed = await _consent.RequestConsentAsync(
                     $"Allow {callerId} to read '{meta.Label}'?", ct).ConfigureAwait(false);
-                if (!consented)
+                if (!helloPassed)
                 {
                     _audit.Append(callerId, "secret.get", request.SecretId, "hello_failed", policy.ToString());
                     throw new EgoException(EgoErrorCode.HelloFailed, "Windows Hello verification failed or was cancelled.");
@@ -131,19 +141,21 @@ public sealed class EgoService
                     throw new EgoException(EgoErrorCode.Denied, $"User denied '{callerId}' access to '{request.SecretId}'.");
                 }
 
-                if (decision == ApprovalDecision.AlwaysAllow)
+                if (decision == ApprovalDecision.RequireWindowsHello)
                 {
-                    _grants.SetGrant(callerId, request.SecretId, GrantPolicy.Silent);
-                }
-                else if (decision == ApprovalDecision.RequireWindowsHello)
-                {
-                    _grants.SetGrant(callerId, request.SecretId, GrantPolicy.WindowsHello);
-                    bool ok = await _consent.RequestConsentAsync($"Allow {callerId} to read '{meta.Label}'?", ct).ConfigureAwait(false);
-                    if (!ok)
+                    helloPassed = await _consent.RequestConsentAsync($"Allow {callerId} to read '{meta.Label}'?", ct).ConfigureAwait(false);
+                    if (!helloPassed)
                     {
                         _audit.Append(callerId, "secret.get", request.SecretId, "hello_failed", GrantPolicy.WindowsHello.ToString());
                         throw new EgoException(EgoErrorCode.HelloFailed, "Windows Hello verification failed or was cancelled.");
                     }
+                }
+
+                if (decision != ApprovalDecision.AllowOnce)
+                {
+                    GrantPolicy answer = decision == ApprovalDecision.AlwaysAllow ? GrantPolicy.Silent : GrantPolicy.WindowsHello;
+                    if (_grants.TryAnswerPrompt(callerId, request.SecretId, meta.OwnerCaller, policy, answer))
+                        _audit.Append(callerId, "grant.set", request.SecretId, "prompt", answer.ToString());
                 }
                 break;
 
@@ -151,7 +163,26 @@ public sealed class EgoService
                 break;
         }
 
-        (SecretMetadata resolvedMeta, byte[] plaintext) = _vault.Get(request.SecretId);
+        // The person may have tightened or revoked access while the question was on screen.
+        GrantPolicy now = _grants.ResolvePolicy(callerId, request.SecretId, meta.OwnerCaller);
+        if (now == GrantPolicy.Deny || now == GrantPolicy.WindowsHello && !helloPassed)
+        {
+            _audit.Append(callerId, "secret.get", request.SecretId, "denied", now.ToString());
+            throw new EgoException(EgoErrorCode.Denied, $"Access to '{request.SecretId}' was changed while asking.");
+        }
+
+        SecretMetadata resolvedMeta;
+        byte[] plaintext;
+        try
+        {
+            (resolvedMeta, plaintext) = _vault.Get(request.SecretId);
+        }
+        catch (CryptographicException)
+        {
+            _audit.Append(callerId, "secret.get", request.SecretId, "decrypt_failed", policy.ToString());
+            throw;
+        }
+
         try
         {
             string encoded = EncodeSecret(plaintext, resolvedMeta.Encoding);
@@ -242,30 +273,21 @@ public sealed class EgoService
         foreach (MigrateItem item in request.Items ?? [])
         {
             SecretIdValidator.Validate(item.SecretId);
-            if (_vault.TryGetMetadata(item.SecretId) is not null)
-            {
-                skipped.Add(item.SecretId);
-                continue;
-            }
-
             byte[] plaintext = DecodeSecret(item.Value, item.Encoding);
-            byte[] expectedHash = SHA256.HashData(plaintext);
             try
             {
+                if (_vault.TryGetMetadata(item.SecretId) is not null)
+                {
+                    // Same value: an earlier batch stopped before it could report this item as migrated.
+                    (IsOnDisk(item.SecretId, plaintext) ? migrated : skipped).Add(item.SecretId);
+                    continue;
+                }
+
                 _vault.Set(item.SecretId, item.Label, plaintext, item.Encoding, item.OwnerCaller, "personal");
 
-                // Read back and verify hash before reporting migrated (THREAT-MODEL T9, 3855A).
-                (_, byte[] readBack) = _vault.Get(item.SecretId);
-                try
-                {
-                    byte[] actualHash = SHA256.HashData(readBack);
-                    if (!CryptographicOperations.FixedTimeEquals(expectedHash, actualHash))
-                        throw new InvalidOperationException($"Migration verification failed for '{item.SecretId}'.");
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(readBack);
-                }
+                // Read back from the file before reporting migrated (THREAT-MODEL T9, 3855A).
+                if (!IsOnDisk(item.SecretId, plaintext))
+                    throw new InvalidOperationException($"Migration verification failed for '{item.SecretId}'.");
 
                 // Auto-grant owning Spoke so migrated secrets keep working without nagging (3858A).
                 _grants.SetGrant(item.OwnerCaller, item.SecretId, GrantPolicy.Silent);
@@ -281,6 +303,19 @@ public sealed class EgoService
         return new MigrateBatchResult(migrated.ToArray(), skipped.ToArray());
     }
 
+    private bool IsOnDisk(string secretId, byte[] expected)
+    {
+        byte[] stored = _vault.ReadFromDisk(secretId);
+        try
+        {
+            return CryptographicOperations.FixedTimeEquals(expected, stored);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(stored);
+        }
+    }
+
     public GrantListResult GrantList(string callerId, GrantListRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -289,11 +324,23 @@ public sealed class EgoService
         return new GrantListResult(_grants.List(request.CallerId));
     }
 
-    public GrantRecord GrantSet(string callerId, GrantSetRequest request)
+    public async Task<GrantRecord> GrantSetAsync(string callerId, GrantSetRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         _replay.ValidateAndRecord(request.Meta);
         RequireShell(callerId, "grant.set");
+        SecretIdValidator.ValidateScope(request.Scope);
+
+        // Switching Windows Hello on needs a PC that has it; switching it off needs the person themself.
+        bool allowed = request.Policy == GrantPolicy.WindowsHello
+            ? await _consent.IsAvailableAsync(ct).ConfigureAwait(false)
+            : request.Policy == GrantPolicy.Deny || !_grants.RequiresHello(request.Scope) ||
+              await _consent.RequestConsentAsync($"Let {request.CallerId} read '{request.Scope}' without Windows Hello?", ct).ConfigureAwait(false);
+        if (!allowed)
+        {
+            _audit.Append(callerId, "grant.set", request.Scope, "hello_failed", request.Policy.ToString());
+            throw new EgoException(EgoErrorCode.HelloFailed, "Windows Hello verification failed, was cancelled or is not set up.");
+        }
 
         GrantRecord record = _grants.SetGrant(request.CallerId, request.Scope, request.Policy);
         _audit.Append(callerId, "grant.set", request.Scope, request.CallerId, request.Policy.ToString());
@@ -306,7 +353,7 @@ public sealed class EgoService
         _replay.ValidateAndRecord(request.Meta);
         RequireShell(callerId, "grant.revoke");
 
-        bool removed = _grants.RevokeGrant(request.CallerId, request.Scope);
+        bool removed = _grants.RevokeGrant(request.CallerId, request.Scope, OwnsScope(request.CallerId, request.Scope));
         int notified = await _notifications.NotifyGrantRevokedAsync(request.CallerId, request.Scope, "user_revoked", ct).ConfigureAwait(false);
         _audit.Append(callerId, "grant.revoke", request.Scope, removed ? "revoked" : "not_found", request.CallerId);
         return new GrantRevokeResult(removed, notified);
@@ -327,6 +374,34 @@ public sealed class EgoService
         RequireShell(callerId, "audit.verify");
         return _audit.Verify();
     }
+
+    /// <summary>Logs a rejected connection, once a minute at most per reason: a program may retry in a tight loop.</summary>
+    public void RecordRejectedCaller(string reason)
+    {
+        long now = Environment.TickCount64;
+        lock (_rejections)
+        {
+            if (_rejections.TryGetValue(reason, out long last) && now - last < 60_000)
+                return;
+            _rejections[reason] = now;
+        }
+        _audit.Append("unknown", "connect", "*", "denied", reason);
+    }
+
+    private bool OwnsScope(string callerId, string scope)
+    {
+        if (string.Equals(callerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal))
+            return true;
+
+        return scope.EndsWith("/*", StringComparison.Ordinal)
+            ? _vault.ListMetadata(scope[..^2]).Any(m => string.Equals(m.OwnerCaller, callerId, StringComparison.Ordinal))
+            : string.Equals(_vault.TryGetMetadata(scope)?.OwnerCaller, callerId, StringComparison.Ordinal);
+    }
+
+    /// <summary>A Spoke creates secrets only in the namespace with its own name; Machines (Quadrum) also has "machines".</summary>
+    private static bool OwnsNamespace(string callerId, string ns) =>
+        string.Equals(callerId, "spoke-" + ns, StringComparison.Ordinal) ||
+        callerId == "spoke-quadrum" && ns == "machines";
 
     private void RequireShell(string callerId, string action)
     {

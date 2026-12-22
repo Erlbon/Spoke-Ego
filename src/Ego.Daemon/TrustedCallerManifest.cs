@@ -12,9 +12,12 @@ public sealed record TrustedCallerEntry(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("sha256")] string Sha256);
 
+/// <param name="IsStillTrusted">False once the manifest no longer lists the caller at the path it connected from.</param>
+public sealed record VerifiedCaller(string CallerId, Func<bool> IsStillTrusted);
+
 public interface ICallerVerifier
 {
-    string VerifyClient(NamedPipeServerStream pipe);
+    VerifiedCaller VerifyClient(NamedPipeServerStream pipe);
 }
 
 /// <summary>
@@ -53,7 +56,15 @@ public sealed class WindowsCallerVerifier : ICallerVerifier
         }
 
         lastWriteUtc = File.GetLastWriteTimeUtc(path);
-        return JsonSerializer.Deserialize<TrustedCallerEntry[]>(File.ReadAllBytes(path)) ?? [];
+        byte[] raw = File.ReadAllBytes(path);
+        try
+        {
+            return JsonSerializer.Deserialize<TrustedCallerEntry[]>(raw) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];   // an unreadable list trusts nobody
+        }
     }
 
     private IReadOnlyList<TrustedCallerEntry> GetCurrentEntries()
@@ -70,18 +81,19 @@ public sealed class WindowsCallerVerifier : ICallerVerifier
             {
                 try
                 {
-                    _entries = LoadEntries(_manifestPath, out _lastWriteUtc);
+                    _entries = LoadEntries(_manifestPath, out DateTime loadedWrite);
+                    _lastWriteUtc = loadedWrite;
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    // Keep last known good manifest if file is mid-replace.
+                    // The file is being replaced right now: keep the last list, the next call reads it again.
                 }
             }
             return _entries;
         }
     }
 
-    public string VerifyClient(NamedPipeServerStream pipe)
+    public VerifiedCaller VerifyClient(NamedPipeServerStream pipe)
     {
         if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint pid) || pid == 0)
             throw new EgoException(EgoErrorCode.CallerUntrusted, "Could not resolve named-pipe client PID.");
@@ -106,7 +118,9 @@ public sealed class WindowsCallerVerifier : ICallerVerifier
                     continue;
             }
 
-            return entry.CallerId;
+            return new VerifiedCaller(entry.CallerId, () => GetCurrentEntries().Any(e =>
+                string.Equals(e.CallerId, entry.CallerId, StringComparison.Ordinal) &&
+                string.Equals(e.Path, entry.Path, StringComparison.OrdinalIgnoreCase)));
         }
 
         throw new EgoException(EgoErrorCode.CallerUntrusted, $"Untrusted caller binary: '{Path.GetFileName(exePath)}'.");
