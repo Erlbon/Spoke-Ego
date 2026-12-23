@@ -17,7 +17,6 @@ public sealed class EgoService
     private readonly IConsentVerifier _consent;
     private readonly IApprovalPrompter _prompter;
     private readonly IGrantNotificationSink _notifications;
-    private readonly string _daemonVersion;
     private readonly Dictionary<string, long> _rejections = new(StringComparer.Ordinal);
 
     public EgoService(
@@ -27,8 +26,7 @@ public sealed class EgoService
         AuditLog audit,
         IConsentVerifier consent,
         IApprovalPrompter prompter,
-        IGrantNotificationSink notifications,
-        string daemonVersion = "0.1.0")
+        IGrantNotificationSink notifications)
     {
         _vault = vault;
         _grants = grants;
@@ -37,14 +35,13 @@ public sealed class EgoService
         _consent = consent;
         _prompter = prompter;
         _notifications = notifications;
-        _daemonVersion = daemonVersion;
     }
 
     public async Task<PingResult> PingAsync(string callerId, MetaOnlyRequest request, CancellationToken ct = default)
     {
         _replay.ValidateAndRecord(request?.Meta);
         bool helloAvailable = await _consent.IsAvailableAsync(ct).ConfigureAwait(false);
-        return new PingResult(EgoConstants.ProtocolVersion, _daemonVersion, callerId, helloAvailable, Capabilities);
+        return new PingResult(EgoConstants.ProtocolVersion, typeof(EgoService).Assembly.GetName().Version!.ToString(3), callerId, helloAvailable, Capabilities);
     }
 
     public async Task<SecretSetResult> SecretSetAsync(string callerId, SecretSetRequest request, CancellationToken ct = default)
