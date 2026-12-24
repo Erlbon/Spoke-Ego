@@ -34,7 +34,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "$(([xml](Get-Content Directory.Build.props)).Project.PropertyGroup[0].Version)".Trim()
+          $version = "$(@(([xml](Get-Content Directory.Build.props)).Project.PropertyGroup)[0].Version)".Trim()
           if ($version -notmatch '^\d+(\.\d+){2,3}$') { throw "Directory.Build.props has no usable version: '$version'" }
           $tag = git ls-remote --tags "https://github.com/$env:GITHUB_REPOSITORY" "refs/tags/v$version"
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the tags.' }
