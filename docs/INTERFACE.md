@@ -94,7 +94,7 @@ Allowed for any verified caller.
   ```json
   {
     "protocol_version": 1,
-    "daemon_version": "0.1.1",
+    "daemon_version": "0.1.2",
     "caller_id": "spoke-garrio",
     "windows_hello_available": true,
     "capabilities": ["vault", "grants", "audit", "migrate"]
