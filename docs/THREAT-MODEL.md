@@ -53,7 +53,7 @@ Spoke-Ego is a standalone, network-free Windows local daemon (`ego-daemon.exe`) 
 4. **Physical presence boundary:** Someone walking up to an unlocked PC while the user is away (guarded for sensitive secrets by Windows Hello).
 
 ### What Ego does NOT claim to stop
-**Malicious code already running as the same Windows user.** On Windows, any process running under the user's own account and integrity level can call DPAPI (`CryptUnprotectData`), inject into another same-user process, or read user-owned files. It can also run its own code inside a trusted program (for example with `DOTNET_STARTUP_HOOKS`, or by replacing a DLL next to the `.exe`) and edit `callers.json`. Spoke-Ego does **not** pretend to be a sandbox against same-user malware; it **scopes** Roda's own parts to least privilege, **slows** opportunistic access, and **logs** every use.
+**Malicious code already running as the same Windows user.** On Windows, any process under the user's own account and integrity level can call DPAPI (`CryptUnprotectData`). It can also inject into another same-user process, or read user-owned files. It can also run its own code inside a trusted program (for example with `DOTNET_STARTUP_HOOKS`, or by replacing a DLL next to the `.exe`) and edit `callers.json`. Spoke-Ego does **not** pretend to be a sandbox against same-user malware; it **scopes** Roda's own parts to least privilege, **slows** opportunistic access, and **logs** every use.
 
 **Rollback to an older copy.** Someone who can write the user's files can put back an older `vault.json`, `grants.json`, or audit log together with its head file. Each is validly sealed, so Ego accepts it: restoring a backup must work, and v1 has no TPM counter to tell the two apart.
 

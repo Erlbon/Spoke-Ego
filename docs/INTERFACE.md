@@ -154,7 +154,7 @@ Lists secret metadata (never values). Callers see only secrets in namespaces the
 - **Result:** `{ "items": [ { ...SecretMetadata... } ] }`
 
 #### `secret.migrate_batch` (`3855A`, `3858A`)
-Restricted to `roda-shell`. Imports interim Windows Credential Manager secrets into Ego one by one, verifies each written secret by decrypting it from the vault file before returning success, and creates a `Silent` grant for the specified `owner_caller` so existing users are not nagged.
+Restricted to `roda-shell`. Imports interim Windows Credential Manager secrets into Ego one by one. Verifies each written secret by decrypting it from the vault file before returning success. Creates a `Silent` grant for the specified `owner_caller`, so existing users are not asked again.
 - **Params:**
   ```json
   {
