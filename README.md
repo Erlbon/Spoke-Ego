@@ -13,8 +13,12 @@ Ego has no window of its own. Roda starts it, shows what is in it, and asks you 
 
 ## What is in the vault
 
-At this time, only the chat in Roda uses Ego. It keeps the passwords of your chat accounts and the key to your chat
-history there. Ego has names ready for databases, other PCs and AI services, but Roda does not save those in it yet.
+The chat in Roda keeps the passwords of your chat accounts and the key to your chat history in Ego.
+
+If you sign in with Google in Roda, Ego keeps that sign-in. Roda gets only a short-lived key, which works for about an
+hour.
+
+Ego has names ready for databases, other PCs and AI services, but Roda does not save those in it yet.
 
 Ego does not keep your Windows password or the passwords of websites. Use a password manager for websites.
 
@@ -84,7 +88,8 @@ trust that program, change the password itself.
 The names of the secrets are not encrypted. A person who can open your files can see which accounts you have, which
 programs use them, and when.
 
-Ego does not use the internet.
+Ego uses the internet only for a Google sign-in, and then connects only to Google. If you do not sign in with Google, Ego
+does not use the internet.
 
 ## If you lose something
 
@@ -113,13 +118,6 @@ Do not post a security problem in public. Write to [erlbon@proton.me](mailto:erl
 - [Developing](docs/DEVELOPING.md): build, tests, releases and command line
 - [Threat model](docs/THREAT-MODEL.md): what Ego protects, how, and what stays outside it
 - [Interface](docs/INTERFACE.md): the messages between Ego and other programs
-
-## Layout
-
-- `src/Ego.Core` — Envelope encryption (AES-256-GCM + DPAPI), grant policy engine, replay guard, sealed audit log, and shared protocol models.
-- `src/Ego.Daemon` — `ego-daemon.exe`: user-SID-locked local named-pipe JSON-RPC server (`StreamJsonRpc`), caller verification (PID → path + SHA-256 manifest), Windows Hello consent, and live revocation notifications.
-- `src/Ego.Client` — Named-pipe client library for Roda and Spokes.
-- `tests/Ego.Tests` — Cryptographic, tamper-detection, grant, replay, migration, and end-to-end pipe tests.
 
 ## Licence
 

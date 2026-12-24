@@ -9,13 +9,15 @@ namespace Spoke.Ego.Daemon;
 public sealed class EgoRpcTarget
 {
     private readonly EgoService _service;
+    private readonly Func<GoogleAccounts> _accounts;
     private readonly string _callerId;
     private readonly Func<bool> _isStillTrusted;
     private readonly bool _alwaysAsk;
 
-    public EgoRpcTarget(EgoService service, VerifiedCaller caller)
+    public EgoRpcTarget(EgoService service, Func<GoogleAccounts> accounts, VerifiedCaller caller)
     {
         _service = service;
+        _accounts = accounts;
         _callerId = caller.CallerId;
         _isStillTrusted = caller.IsStillTrusted;
         _alwaysAsk = caller.AlwaysAsk;
@@ -68,6 +70,30 @@ public sealed class EgoRpcTarget
     [JsonRpcMethod("audit.verify", UseSingleObjectParameterDeserialization = true)]
     public Task<AuditVerifyResult> AuditVerifyAsync(MetaOnlyRequest request) =>
         ExecuteAsync(() => Task.FromResult(_service.AuditVerify(_callerId, request)));
+
+    [JsonRpcMethod("account.set_client", UseSingleObjectParameterDeserialization = true)]
+    public Task<AccountSetClientResult> AccountSetClientAsync(AccountSetClientRequest request) =>
+        ExecuteAsync(() => Task.FromResult(_accounts().SetClient(_callerId, request)));
+
+    [JsonRpcMethod("account.sign_in_start", UseSingleObjectParameterDeserialization = true)]
+    public Task<AccountSignInStartResult> AccountSignInStartAsync(MetaOnlyRequest request) =>
+        ExecuteAsync(() => Task.FromResult(_accounts().StartSignIn(_callerId, request)));
+
+    [JsonRpcMethod("account.sign_in_finish", UseSingleObjectParameterDeserialization = true)]
+    public Task<AccountSignInResult> AccountSignInFinishAsync(MetaOnlyRequest request, CancellationToken ct) =>
+        ExecuteAsync(() => _accounts().FinishSignInAsync(_callerId, request, ct));
+
+    [JsonRpcMethod("account.sign_in_cancel", UseSingleObjectParameterDeserialization = true)]
+    public Task<AccountSignInCancelResult> AccountSignInCancelAsync(MetaOnlyRequest request) =>
+        ExecuteAsync(() => Task.FromResult(_accounts().CancelSignIn(_callerId, request)));
+
+    [JsonRpcMethod("account.token", UseSingleObjectParameterDeserialization = true)]
+    public Task<AccountTokenResult> AccountTokenAsync(AccountIdRequest request, CancellationToken ct) =>
+        ExecuteAsync(() => _accounts().GetTokenAsync(_callerId, request, ct));
+
+    [JsonRpcMethod("account.sign_out", UseSingleObjectParameterDeserialization = true)]
+    public Task<AccountSignOutResult> AccountSignOutAsync(AccountIdRequest request, CancellationToken ct) =>
+        ExecuteAsync(() => _accounts().SignOutAsync(_callerId, request, ct));
 
     private async Task<T> ExecuteAsync<T>(Func<Task<T>> action)
     {

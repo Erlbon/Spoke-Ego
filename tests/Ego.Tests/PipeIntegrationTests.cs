@@ -36,7 +36,7 @@ public sealed class PipeIntegrationTests : IDisposable
         var prompter = new AlwaysAllowPrompter();
 
         EgoService? service = null;
-        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!, () => throw new NotSupportedException());
         service = new EgoService(vault, grants, replay, audit, consent, prompter, server);
         server.Start();
 
@@ -89,7 +89,7 @@ public sealed class PipeIntegrationTests : IDisposable
         var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"), new DpapiMasterKeyProtector());
         var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"), TestKey, adoptUnsealed: true);
         EgoService? service = null;
-        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!, () => throw new NotSupportedException());
         service = new EgoService(vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit.jsonl"), TestKey, adoptUnsealed: true),
             new AlwaysAllowConsent(), new AlwaysAllowPrompter(), server);
         server.Start();
@@ -116,7 +116,7 @@ public sealed class PipeIntegrationTests : IDisposable
         var vault = new VaultStore(Path.Combine(_tempDir, "vault-prompt.json"), new DpapiMasterKeyProtector());
         var grants = new GrantStore(Path.Combine(_tempDir, "grants-prompt.json"), TestKey, adoptUnsealed: true);
         EgoService? service = null;
-        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!, () => throw new NotSupportedException());
         service = new EgoService(
             vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-prompt.jsonl"), TestKey, adoptUnsealed: true),
             new AlwaysAllowConsent(), server, server);
@@ -154,7 +154,7 @@ public sealed class PipeIntegrationTests : IDisposable
         Assert.Equal(EgoErrorCode.Denied, denied.ErrorCode);
 
         // A second daemon must not share the pipe
-        await using var secondServer = new EgoPipeServer(pipeName, verifier, () => service!);
+        await using var secondServer = new EgoPipeServer(pipeName, verifier, () => service!, () => throw new NotSupportedException());
         Assert.ThrowsAny<Exception>(secondServer.Start);
     }
 
@@ -169,7 +169,7 @@ public sealed class PipeIntegrationTests : IDisposable
         var vault = new VaultStore(Path.Combine(_tempDir, "vault-reload.json"), new DpapiMasterKeyProtector());
         var grants = new GrantStore(Path.Combine(_tempDir, "grants-reload.json"), TestKey, adoptUnsealed: true);
         EgoService? service = null;
-        await using var server = new EgoPipeServer(pipeName, verifier, () => service!);
+        await using var server = new EgoPipeServer(pipeName, verifier, () => service!, () => throw new NotSupportedException());
         service = new EgoService(
             vault, grants, new ReplayGuard(), new AuditLog(Path.Combine(_tempDir, "audit-reload.jsonl"), TestKey, adoptUnsealed: true),
             new AlwaysAllowConsent(), server, server);

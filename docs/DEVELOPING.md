@@ -1,11 +1,18 @@
 # Spoke-Ego for developers
 
-Back to the [README](../README.md). The parts of the source are under [Layout](../README.md#layout) in the README.
+Back to the [README](../README.md).
 
 Read these first:
 
 - [THREAT-MODEL.md](THREAT-MODEL.md): what Ego protects, how, and what stays outside it
 - [INTERFACE.md](INTERFACE.md): the pipe, the messages, the grant policies and the error codes
+
+## Layout
+
+- `src/Ego.Core` — Envelope encryption (AES-256-GCM + DPAPI), grant policy engine, replay guard, sealed audit log, and shared protocol models.
+- `src/Ego.Daemon` — `ego-daemon.exe`: user-SID-locked local named-pipe JSON-RPC server (`StreamJsonRpc`), caller verification (PID → path + SHA-256 manifest), Windows Hello consent, live revocation notifications, and Google sign-in (OAuth 2.0 with PKCE).
+- `src/Ego.Client` — Named-pipe client library for Roda and Spokes.
+- `tests/Ego.Tests` — Cryptographic, tamper-detection, grant, replay, migration, and end-to-end pipe tests.
 
 ## Build and test
 

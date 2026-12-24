@@ -21,8 +21,10 @@ Directory.CreateDirectory(dataDir);
 using FileStream dataLock = File.Open(Path.Combine(dataDir, "daemon.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
 // The pipe is claimed before any file is read or upgraded, so a daemon from before the lock keeps its files to itself.
-var ready = new TaskCompletionSource<EgoService>();
-await using var server = new EgoPipeServer(pipeName, WindowsCallerVerifier.FromManifestFile(manifestPath), () => ready.Task.GetAwaiter().GetResult());
+var ready = new TaskCompletionSource<(EgoService Service, GoogleAccounts Accounts)>();
+await using var server = new EgoPipeServer(pipeName, WindowsCallerVerifier.FromManifestFile(manifestPath),
+    () => ready.Task.GetAwaiter().GetResult().Service,
+    () => ready.Task.GetAwaiter().GetResult().Accounts);
 server.Start();
 
 var vault = new VaultStore(Path.Combine(dataDir, "vault.json"));
@@ -31,7 +33,11 @@ var audit = new AuditLog(Path.Combine(dataDir, "audit.jsonl"), vault.DeriveKey("
 vault.Seal();
 if (grants.WasReset)
     audit.Append("ego-daemon", "grant.reset", "*", "damaged_or_missing", "none");
-ready.SetResult(new EgoService(vault, grants, new ReplayGuard(), audit, new WindowsHelloConsentVerifier(), server, server));
+var replay = new ReplayGuard();
+using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+ready.SetResult((
+    new EgoService(vault, grants, replay, audit, new WindowsHelloConsentVerifier(), server, server),
+    new GoogleAccounts(vault, replay, audit, server, http)));
 
 using var shutdown = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
