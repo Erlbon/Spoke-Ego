@@ -9,7 +9,7 @@ Local identity and secrets vault for Roda and its Spokes.
 ## Layout
 
 - `src/Ego.Core` — Envelope encryption (AES-256-GCM + DPAPI), grant policy engine, replay guard, sealed audit log, and shared protocol models.
-- `src/Ego.Daemon` — `ego-daemon.exe`: user-SID-locked local named-pipe JSON-RPC server (`StreamJsonRpc`), caller verification (PID → path + SHA-256 manifest), Windows Hello consent, and live revocation notifications.
+- `src/Ego.Daemon` — `ego-daemon.exe`: user-SID-locked local named-pipe JSON-RPC server (`StreamJsonRpc`), caller verification (PID → path + SHA-256 manifest), Windows Hello consent, live revocation notifications, and Google sign-in (OAuth 2.0 with PKCE).
 - `src/Ego.Client` — Named-pipe client library for Roda and Spokes.
 - `tests/Ego.Tests` — Cryptographic, tamper-detection, grant, replay, migration, and end-to-end pipe tests.
 

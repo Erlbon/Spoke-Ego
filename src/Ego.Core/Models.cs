@@ -8,6 +8,10 @@ public static class EgoConstants
     public const int ProtocolVersion = 1;
     public const string RodaShellCallerId = "roda-shell";
     public const int MaxSecretIdLength = 128;
+
+    /// <summary>Online sign-ins. No caller can read, write or delete these as secrets; only the account.* methods use them.</summary>
+    public const string AccountNamespace = "account";
+
     public static readonly TimeSpan ReplayWindow = TimeSpan.FromSeconds(30);
 }
 
@@ -84,7 +88,9 @@ public enum EgoErrorCode
     NotFound = -32005,
     VersionConflict = -32006,
     PromptTimeout = -32007,
-    NamespaceForbidden = -32008
+    NamespaceForbidden = -32008,
+    SignInNeeded = -32009,
+    NetworkFailed = -32010
 }
 
 public sealed class EgoException : Exception
@@ -237,6 +243,35 @@ public sealed record AuditTailResult(
 
 public sealed record MetaOnlyRequest(
     [property: JsonPropertyName("meta")] RequestMeta Meta);
+
+public sealed record AccountSetClientRequest(
+    [property: JsonPropertyName("meta")] RequestMeta Meta,
+    [property: JsonPropertyName("client_id")] string ClientId,
+    [property: JsonPropertyName("client_secret")] string? ClientSecret = null);
+
+public sealed record AccountSetClientResult(
+    [property: JsonPropertyName("saved")] bool Saved);
+
+public sealed record AccountSignInStartResult(
+    [property: JsonPropertyName("url")] string Url);
+
+public sealed record AccountSignInResult(
+    [property: JsonPropertyName("account_id")] string AccountId,
+    [property: JsonPropertyName("email")] string Email);
+
+public sealed record AccountSignInCancelResult(
+    [property: JsonPropertyName("cancelled")] bool Cancelled);
+
+public sealed record AccountIdRequest(
+    [property: JsonPropertyName("meta")] RequestMeta Meta,
+    [property: JsonPropertyName("account_id")] string AccountId);
+
+public sealed record AccountTokenResult(
+    [property: JsonPropertyName("access_token")] string AccessToken,
+    [property: JsonPropertyName("expires_utc")] DateTimeOffset ExpiresUtc);
+
+public sealed record AccountSignOutResult(
+    [property: JsonPropertyName("revoked_at_google")] bool RevokedAtGoogle);
 
 public sealed record GrantRevokedNotification(
     [property: JsonPropertyName("scope")] string Scope,

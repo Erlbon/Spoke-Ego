@@ -8,7 +8,7 @@ Licence: Apache License 2.0 (`3857A`)
 
 ## 1. Purpose and v1 Scope
 
-Spoke-Ego is a standalone, network-free Windows local daemon (`ego-daemon.exe`) that holds secrets for Roda and its Spokes, enforces per-caller grants (including optional Windows Hello consent), and writes a tamper-evident audit log.
+Spoke-Ego is a standalone Windows local daemon (`ego-daemon.exe`; since 0.2.0 it connects to Google's sign-in servers, and only once the person signs in there) that holds secrets for Roda and its Spokes, enforces per-caller grants (including optional Windows Hello consent), and writes a tamper-evident audit log.
 
 **In scope for v1 (`3850A`):**
 - Local encrypted secrets vault (no size cap; replaces Windows Credential Manager's 2,560-byte limit).
@@ -19,7 +19,7 @@ Spoke-Ego is a standalone, network-free Windows local daemon (`ego-daemon.exe`) 
 - Automatic one-time migration from Roda's interim Windows Credential Manager entries (`3855A`).
 
 **Explicitly out of scope for v1 (deferred to later slices):**
-- OAuth 2.0 / OIDC browser sign-in and short-lived token refresh (`3850A`).
+- OAuth 2.0 / OIDC browser sign-in and short-lived token refresh (`3850A`). Built for Google in 0.2.0: threats T11 and T12.
 - Direct TPM sealing of the master key (`3851A` — deferred until encrypted backup/recovery exists).
 - Non-account action approvals for AI agents, MCP tools, or admin elevation (`3853A`).
 - Encrypted backup/export files (`3856A`).
@@ -107,6 +107,8 @@ Spoke-Ego is a standalone, network-free Windows local daemon (`ego-daemon.exe`) 
 | T8 | **Audit log tampering** | Hiding unauthorized secret access | Keyed hash chain and sealed head; `audit.verify` surfaces any broken link, truncation or deletion, and a break stays visible | Same-user malware can derive the key through DPAPI, or restore an older log and head together |
 | T9 | **Partial failure during Credential Manager migration (`3855A`)** | Lost secret (e.g., Garrio history key) | Write to Ego → read back from the vault file & verify byte equality → only then delete old Credential Manager entry; log outcome | Very low |
 | T10 | **Malicious same-user binary impersonates or injects into a Spoke** | Secret extraction | Out of Windows' same-user security boundary; slowed by hash check + Windows Hello + audit trail | Inherent OS limitation (documented honestly) |
+| T11 | **Another program answers or intercepts the browser's return from Google** | Sign-in to the wrong account, or a stolen code | The listener is on `127.0.0.1` with exclusive use of its port, open only during a sign-in; an answer without the random `state` is ignored; a caught code is useless without the PKCE verifier, which never leaves Ego | Low |
+| T12 | **The Google refresh token leaks** | Lasting read access to the calendar | Never handed out, not even to Roda (`account/*` is refused by all `secret.*` methods); only read-only calendar permissions; sign-out revokes it at Google | Access tokens in Roda's memory work for about an hour |
 
 ---
 

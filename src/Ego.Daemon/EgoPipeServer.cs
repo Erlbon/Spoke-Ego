@@ -20,6 +20,7 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
     private readonly string _pipeName;
     private readonly ICallerVerifier _callerVerifier;
     private readonly Func<EgoService> _serviceFactory;
+    private readonly Func<GoogleAccounts> _accountsFactory;
     private readonly TimeProvider _time;
     private readonly ConcurrentDictionary<Guid, ClientConnection> _connections = new();
     private CancellationTokenSource? _cts;
@@ -31,11 +32,13 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
         string pipeName,
         ICallerVerifier callerVerifier,
         Func<EgoService> serviceFactory,
+        Func<GoogleAccounts> accountsFactory,
         TimeProvider? time = null)
     {
         _pipeName = pipeName;
         _callerVerifier = callerVerifier;
         _serviceFactory = serviceFactory;
+        _accountsFactory = accountsFactory;
         _time = time ?? TimeProvider.System;
     }
 
@@ -100,7 +103,7 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
 
             var formatter = new SystemTextJsonFormatter();
             var handler = new HeaderDelimitedMessageHandler(pipe, pipe, formatter);
-            rpc = new JsonRpc(handler, new EgoRpcTarget(_serviceFactory(), caller));
+            rpc = new JsonRpc(handler, new EgoRpcTarget(_serviceFactory(), _accountsFactory, caller));
 
             var connection = new ClientConnection(_time.GetTimestamp(), caller, rpc);
             _connections[connId] = connection;

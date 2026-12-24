@@ -51,6 +51,7 @@ Reserved v1 namespaces:
 - `quaero/connection/<id>` — database connection secrets
 - `machines/<id>` — remote machine / VNC / Tailscale logins
 - `code/provider/<name>` — optional Code/AI room API keys (`3854A`)
+- `account/google-client`, `account/google/<number>` — Roda's registration with Google and the sign-ins (label: the email address). `secret.get`, `secret.set`, `secret.delete` and `secret.migrate_batch` refuse this namespace for every caller; only the methods in section 4.5 use it
 
 ### Secret metadata (readable without decrypting secret values)
 ```json
@@ -201,6 +202,21 @@ Verifies the full hash chain from entry 1 to the sealed head, so a cut-off end o
 - **Params:** `{ "meta": { ... } }`
 - **Result:** `{ "valid": true, "entries_checked": 42, "first_broken_seq": null }`
 
+### 4.5 Google accounts (Restricted to `roda-shell`; `ego.ping` lists `accounts`)
+
+OAuth 2.0 with PKCE in the person's own browser. The refresh token stays in Ego; Roda gets access tokens that last about an hour. Permissions asked for: the address, and reading the calendar list and events.
+
+| Method | Params besides `meta` | Result |
+|---|---|---|
+| `account.set_client` | `client_id`, `client_secret` (may be null) | `{ "saved": true }` |
+| `account.sign_in_start` | none | `{ "url": "https://accounts.google.com/..." }`; the caller opens it. Ego listens on `127.0.0.1` for the answer, five minutes at most. A new start ends the one before |
+| `account.sign_in_finish` | none | `{ "account_id": "account/google/<number>", "email": "..." }`; waits for the browser |
+| `account.sign_in_cancel` | none | `{ "cancelled": true }` |
+| `account.token` | `account_id` | `{ "access_token": "...", "expires_utc": "..." }` |
+| `account.sign_out` | `account_id` | `{ "revoked_at_google": true }`; `false` when Google could not be reached: removed here, still listed at Google |
+
+A sign-in without the calendar permission is refused with `EGO_DENIED` and revoked at Google.
+
 ---
 
 ## 5. Notifications (Daemon → Connected Clients)
@@ -258,6 +274,8 @@ Standard JSON-RPC error object `{ "code": -320xx, "message": "...", "data": { "r
 | `-32006` | `EGO_VERSION_CONFLICT` | `expected_version` did not match current secret version |
 | `-32007` | `EGO_PROMPT_TIMEOUT` | Approval prompt timed out with no user response |
 | `-32008` | `EGO_NAMESPACE_FORBIDDEN` | Caller attempted to write/list outside its permitted namespace |
+| `-32009` | `EGO_SIGN_IN_NEEDED` | Google no longer accepts the sign-in; the person must sign in again |
+| `-32010` | `EGO_NETWORK_FAILED` | Google could not be reached |
 
 ---
 

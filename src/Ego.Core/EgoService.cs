@@ -8,7 +8,7 @@ namespace Spoke.Ego.Core;
 /// </summary>
 public sealed class EgoService
 {
-    private static readonly string[] Capabilities = ["vault", "grants", "audit", "migrate"];
+    private static readonly string[] Capabilities = ["vault", "grants", "audit", "migrate", "accounts"];
 
     private readonly VaultStore _vault;
     private readonly GrantStore _grants;
@@ -49,6 +49,7 @@ public sealed class EgoService
         ArgumentNullException.ThrowIfNull(request);
         _replay.ValidateAndRecord(request.Meta);
         SecretIdValidator.Validate(request.SecretId);
+        RefuseAccounts(callerId, "secret.set", request.SecretId);
 
         SecretMetadata? existing = _vault.TryGetMetadata(request.SecretId);
         bool isShell = string.Equals(callerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal);
@@ -98,6 +99,7 @@ public sealed class EgoService
         ArgumentNullException.ThrowIfNull(request);
         _replay.ValidateAndRecord(request.Meta);
         SecretIdValidator.Validate(request.SecretId);
+        RefuseAccounts(callerId, "secret.get", request.SecretId);
 
         SecretMetadata? meta = _vault.TryGetMetadata(request.SecretId);
         if (meta is null)
@@ -197,6 +199,7 @@ public sealed class EgoService
         ArgumentNullException.ThrowIfNull(request);
         _replay.ValidateAndRecord(request.Meta);
         SecretIdValidator.Validate(request.SecretId);
+        RefuseAccounts(callerId, "secret.delete", request.SecretId);
 
         SecretMetadata? existing = _vault.TryGetMetadata(request.SecretId);
         if (existing is null)
@@ -270,6 +273,7 @@ public sealed class EgoService
         foreach (MigrateItem item in request.Items ?? [])
         {
             SecretIdValidator.Validate(item.SecretId);
+            RefuseAccounts(callerId, "secret.migrate", item.SecretId);
             byte[] plaintext = DecodeSecret(item.Value, item.Encoding);
             try
             {
@@ -399,6 +403,15 @@ public sealed class EgoService
     private static bool OwnsNamespace(string callerId, string ns) =>
         string.Equals(callerId, "spoke-" + ns, StringComparison.Ordinal) ||
         callerId == "spoke-quadrum" && ns == "machines";
+
+    private void RefuseAccounts(string callerId, string action, string secretId)
+    {
+        if (SecretIdValidator.GetNamespace(secretId) == EgoConstants.AccountNamespace)
+        {
+            _audit.Append(callerId, action, secretId, "denied", "account");
+            throw new EgoException(EgoErrorCode.Denied, "A sign-in never leaves Ego; use the account methods.");
+        }
+    }
 
     private void RequireShell(string callerId, string action)
     {
