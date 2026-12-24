@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Spoke.Ego.Core;
+using Spoke.Ego.Daemon;
 
 namespace Spoke.Ego.Tests;
 
@@ -251,13 +252,95 @@ public sealed class SecurityAndPolicyTests : IDisposable
         Assert.Equal("the key"u8.ToArray(), vault.ReadFromDisk("garrio/history-key"));
     }
 
-    private (EgoService Service, VaultStore Vault, GrantStore Grants) CreateService(IApprovalPrompter prompter, IConsentVerifier? consent = null)
+    [Fact]
+    public async Task QuestionWithoutAnAnswer_IsLoggedAsTimedOut()
     {
-        var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"));
+        var prompter = new StubPrompter(ApprovalDecision.AlwaysAllow)
+        {
+            WhileOpen = () => throw new EgoException(EgoErrorCode.PromptTimeout, "no answer")
+        };
+        (EgoService service, VaultStore vault, GrantStore grants) = CreateService(prompter, protector: new PlainProtector());
+        vault.Set("garrio/history-key", "Key", "v"u8, "utf8", "spoke-garrio", "personal");
+
+        var ex = await Assert.ThrowsAsync<EgoException>(() =>
+            service.SecretGetAsync("spoke-garrio", new SecretGetRequest(FreshMeta(), "garrio/history-key")));
+
+        Assert.Equal(EgoErrorCode.PromptTimeout, ex.ErrorCode);
+        AuditEntry entry = Assert.Single(service.AuditTail(EgoConstants.RodaShellCallerId, new AuditTailRequest(FreshMeta())).Entries);
+        Assert.Equal(("spoke-garrio", "secret.get", "garrio/history-key", "timed_out"), (entry.CallerId, entry.Action, entry.SecretId, entry.Outcome));
+        Assert.True(service.AuditVerify(EgoConstants.RodaShellCallerId, new MetaOnlyRequest(FreshMeta())).Valid);
+        Assert.Empty(grants.List());
+    }
+
+    [Fact]
+    public async Task DeletedSecret_IsToldOnlyToCallersWithAccess()
+    {
+        var sink = new RecordingNotificationSink();
+        (EgoService service, VaultStore vault, GrantStore grants) = CreateService(new StubPrompter(ApprovalDecision.Deny), protector: new PlainProtector(), sink: sink);
+        vault.Set("garrio/history-key", "Key", "v"u8, "utf8", "spoke-garrio", "personal");
+        grants.SetGrant("spoke-quaero", "garrio/history-key", GrantPolicy.Silent);
+        grants.SetGrant("spoke-quadrum", "garrio/*", GrantPolicy.AskOnce);
+        grants.SetGrant("spoke-generalmajor", "garrio/history-key", GrantPolicy.Deny);
+        grants.SetGrant("spoke-other", "garrio/account/irc/alice", GrantPolicy.Silent);
+
+        await service.SecretDeleteAsync("spoke-garrio", new SecretIdRequest(FreshMeta(), "garrio/history-key"));
+
+        Assert.Equal([EgoConstants.RodaShellCallerId, "spoke-garrio", "spoke-quadrum", "spoke-quaero"],
+            sink.Revocations.Select(r => r.CallerId).Order(StringComparer.Ordinal));
+        Assert.All(sink.Revocations, r => Assert.Equal(("garrio/history-key", "secret_deleted"), (r.Scope, r.Reason)));
+    }
+
+    [Fact]
+    public void CallerEntryWithoutAPath_IsOnlyUsedWhenNoFullEntryMatches_AndNeverForRoda()
+    {
+        string exe = Path.Combine(_tempDir, "Garrio.exe");
+        TrustedCallerEntry[] list = JsonSerializer.Deserialize<TrustedCallerEntry[]>("""
+            [{"caller_id":"roda-shell","sha256":"aa"},{"caller_id":"spoke-garrio","sha256":"aa"},{"caller_id":"spoke-quaero","path":"","sha256":"bb"}]
+            """)!;
+
+        Assert.Equal("spoke-garrio", WindowsCallerVerifier.FindEntry(list, exe, "aa")?.CallerId);
+        Assert.Equal("spoke-quaero", WindowsCallerVerifier.FindEntry(list, exe, "BB")?.CallerId);
+        Assert.Null(WindowsCallerVerifier.FindEntry(list, exe, "cc"));
+
+        var full = new TrustedCallerEntry("spoke-garrio", exe, "aa");
+        Assert.Same(full, WindowsCallerVerifier.FindEntry([.. list, full], exe, "aa"));
+        Assert.Null(WindowsCallerVerifier.FindEntry([full], Path.Combine(_tempDir, "moved", "Garrio.exe"), "aa"));
+    }
+
+    [Fact]
+    public async Task CallerWithoutAPath_IsAskedEveryTime_AndTheAnswerIsNotSaved()
+    {
+        int questions = 0;
+        var prompter = new StubPrompter(ApprovalDecision.AlwaysAllow) { WhileOpen = () => questions++ };
+        (EgoService service, VaultStore vault, GrantStore grants) = CreateService(prompter, protector: new PlainProtector());
+        vault.Set("garrio/history-key", "Key", "v"u8, "utf8", "spoke-garrio", "personal");
+        Task Read(bool alwaysAsk) => service.SecretGetAsync("spoke-garrio", new SecretGetRequest(FreshMeta(), "garrio/history-key"), alwaysAsk: alwaysAsk);
+
+        await Read(alwaysAsk: true);
+        Assert.Empty(grants.List());
+
+        grants.SetGrant("spoke-garrio", "garrio/history-key", GrantPolicy.Silent);
+        await Read(alwaysAsk: true);
+        Assert.Equal(2, questions);
+        await Read(alwaysAsk: false);
+        Assert.Equal(2, questions);
+    }
+
+    private (EgoService Service, VaultStore Vault, GrantStore Grants) CreateService(
+        IApprovalPrompter prompter, IConsentVerifier? consent = null, IMasterKeyProtector? protector = null, RecordingNotificationSink? sink = null)
+    {
+        var vault = new VaultStore(Path.Combine(_tempDir, "vault.json"), protector);
         var grants = new GrantStore(Path.Combine(_tempDir, "grants.json"), TestKey, adoptUnsealed: true);
         var audit = new AuditLog(Path.Combine(_tempDir, "audit.jsonl"), TestKey, adoptUnsealed: true);
         return (new EgoService(vault, grants, new ReplayGuard(), audit, consent ?? new StubConsentVerifier(available: false, result: false),
-            prompter, new RecordingNotificationSink()), vault, grants);
+            prompter, sink ?? new RecordingNotificationSink()), vault, grants);
+    }
+
+    /// <summary>Stands in for DPAPI, so that these tests also run where Windows is not there.</summary>
+    private sealed class PlainProtector : IMasterKeyProtector
+    {
+        public byte[] Protect(byte[] plaintextMasterKey) => [.. plaintextMasterKey];
+        public byte[] Unprotect(byte[] protectedMasterKey, int vaultFormatVersion) => [.. protectedMasterKey];
     }
 
     private sealed class StubConsentVerifier(bool available, bool result) : IConsentVerifier

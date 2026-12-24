@@ -21,6 +21,8 @@ Licence: Apache License 2.0 (`3857A`)
 ### Connection authentication (`3852A`)
 When a client connects, `ego-daemon.exe` resolves the client's identity from the OS pipe handle (`GetNamedPipeClientProcessId` → `QueryFullProcessImageName` → SHA-256 hash) and maps it to a known `caller_id` (e.g. `roda-shell`, `spoke-garrio`, `spoke-quaero`, `spoke-quadrum`). Unknown or modified binaries are rejected before any RPC executes: the daemon closes the pipe. A caller taken off the list while connected gets `EGO_CALLER_UNTRUSTED` on its next request.
 
+An entry in `callers.json` needs `caller_id`, `path` and `sha256`. An entry without a path still loads, but its hash alone gives no standing permission: the user is asked on every `secret.get`, and the answer is not saved. An entry for `roda-shell` without a path is ignored. Roda writes the full list again each time it starts.
+
 ### Replay protection
 Every request `params` object must include a `meta` block:
 
@@ -93,7 +95,7 @@ Allowed for any verified caller.
   ```json
   {
     "protocol_version": 1,
-    "daemon_version": "0.1.1",
+    "daemon_version": "0.2.0",
     "caller_id": "spoke-garrio",
     "windows_hello_available": true,
     "capabilities": ["vault", "grants", "audit", "migrate"]
@@ -120,7 +122,7 @@ Creates or updates a secret. Caller must own the target namespace (`spoke-<names
 - **Result:** `{ "secret_id": "garrio/history-key", "version": 1, "updated_utc": "..." }`
 
 #### `secret.get`
-Returns a secret value if the caller has an active grant (prompting or running Windows Hello per policy). Logs every allow/deny to the audit chain.
+Returns a secret value if the caller has an active grant (prompting or running Windows Hello per policy). Logs every allow/deny to the audit chain; a question without an answer has the outcome `timed_out`.
 - **Params:**
   ```json
   {
@@ -140,7 +142,7 @@ Returns a secret value if the caller has an active grant (prompting or running W
   ```
 
 #### `secret.delete`
-Deletes a secret and revokes any grants bound exclusively to it. Emits `grant.revoked` to connected clients holding that secret.
+Deletes a secret and revokes any grants bound exclusively to it. Emits `grant.revoked` to the connected clients that have access to that secret: its owner, `roda-shell`, and callers with a grant other than `Deny`.
 - **Params:** `{ "meta": { ... }, "secret_id": "garrio/history-key" }`
 - **Result:** `{ "deleted": true }`
 
@@ -155,7 +157,7 @@ Lists secret metadata (never values). Callers see only secrets in namespaces the
 - **Result:** `{ "items": [ { ...SecretMetadata... } ] }`
 
 #### `secret.migrate_batch` (`3855A`, `3858A`)
-Restricted to `roda-shell`. Imports interim Windows Credential Manager secrets into Ego one by one, verifies each written secret by decrypting it from the vault file before returning success, and creates a `Silent` grant for the specified `owner_caller` so existing users are not nagged.
+Restricted to `roda-shell`. Imports interim Windows Credential Manager secrets into Ego one by one. Verifies each written secret by decrypting it from the vault file before returning success. Creates a `Silent` grant for the specified `owner_caller`, so existing users are not asked again.
 - **Params:**
   ```json
   {
@@ -266,7 +268,7 @@ Standard JSON-RPC error object `{ "code": -320xx, "message": "...", "data": { "r
 
 | Code | Symbolic Name | Meaning |
 |---|---|---|
-| `-32001` | `EGO_CALLER_UNTRUSTED` | Caller executable path or SHA-256 hash is not in the trusted manifest |
+| `-32001` | `EGO_CALLER_UNTRUSTED` | Caller executable path and SHA-256 hash are not in the trusted manifest |
 | `-32002` | `EGO_REPLAY_DETECTED` | Nonce reused or timestamp outside ±30s window |
 | `-32003` | `EGO_DENIED` | Grant policy is `Deny` or user clicked Deny on the approval prompt |
 | `-32004` | `EGO_HELLO_FAILED` | Windows Hello verification cancelled, failed, or unavailable |

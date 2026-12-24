@@ -12,6 +12,7 @@ public sealed class EgoRpcTarget
     private readonly Func<GoogleAccounts> _accounts;
     private readonly string _callerId;
     private readonly Func<bool> _isStillTrusted;
+    private readonly bool _alwaysAsk;
 
     public EgoRpcTarget(EgoService service, Func<GoogleAccounts> accounts, VerifiedCaller caller)
     {
@@ -19,6 +20,7 @@ public sealed class EgoRpcTarget
         _accounts = accounts;
         _callerId = caller.CallerId;
         _isStillTrusted = caller.IsStillTrusted;
+        _alwaysAsk = caller.AlwaysAsk;
     }
 
     [JsonRpcMethod("ego.ping", UseSingleObjectParameterDeserialization = true)]
@@ -31,7 +33,7 @@ public sealed class EgoRpcTarget
 
     [JsonRpcMethod("secret.get", UseSingleObjectParameterDeserialization = true)]
     public Task<SecretGetResult> SecretGetAsync(SecretGetRequest request, CancellationToken ct) =>
-        ExecuteAsync(() => _service.SecretGetAsync(_callerId, request, ct));
+        ExecuteAsync(() => _service.SecretGetAsync(_callerId, request, ct, _alwaysAsk));
 
     [JsonRpcMethod("secret.delete", UseSingleObjectParameterDeserialization = true)]
     public Task<SecretDeleteResult> SecretDeleteAsync(SecretIdRequest request, CancellationToken ct) =>

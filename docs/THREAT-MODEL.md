@@ -53,7 +53,7 @@ Spoke-Ego is a standalone Windows local daemon (`ego-daemon.exe`; since 0.2.0 it
 4. **Physical presence boundary:** Someone walking up to an unlocked PC while the user is away (guarded for sensitive secrets by Windows Hello).
 
 ### What Ego does NOT claim to stop
-**Malicious code already running as the same Windows user.** On Windows, any process running under the user's own account and integrity level can call DPAPI (`CryptUnprotectData`), inject into another same-user process, or read user-owned files. It can also run its own code inside a trusted program (for example with `DOTNET_STARTUP_HOOKS`, or by replacing a DLL next to the `.exe`) and edit `callers.json`. Spoke-Ego does **not** pretend to be a sandbox against same-user malware; it **scopes** Roda's own parts to least privilege, **slows** opportunistic access, and **logs** every use.
+**Malicious code already running as the same Windows user.** On Windows, any process under the user's own account and integrity level can call DPAPI (`CryptUnprotectData`). It can also inject into another same-user process, or read user-owned files. It can also run its own code inside a trusted program (for example with `DOTNET_STARTUP_HOOKS`, or by replacing a DLL next to the `.exe`) and edit `callers.json`. Spoke-Ego does **not** pretend to be a sandbox against same-user malware; it **scopes** Roda's own parts to least privilege, **slows** opportunistic access, and **logs** every use.
 
 **Rollback to an older copy.** Someone who can write the user's files can put back an older `vault.json`, `grants.json`, or audit log together with its head file. Each is validly sealed, so Ego accepts it: restoring a backup must work, and v1 has no TPM counter to tell the two apart.
 
@@ -84,7 +84,7 @@ Spoke-Ego is a standalone Windows local daemon (`ego-daemon.exe`; since 0.2.0 it
 - **Caller verification (every connection):**
   1. Obtain client PID via `GetNamedPipeClientProcessId`.
   2. Open process with `PROCESS_QUERY_LIMITED_INFORMATION` and read full NT/Win32 image path (`QueryFullProcessImageName`).
-  3. Compute SHA-256 of the executable on disk and match `(path, sha256)` against Roda's installed parts manifest (or Ego's own trusted-callers list).
+  3. Compute SHA-256 of the executable on disk and match `(path, sha256)` against Roda's installed parts manifest (or Ego's own trusted-callers list). Both must match. An entry without a path gives no standing permission: every read asks the user, and `roda-shell` is refused.
   4. The hash covers the `.exe` only. It tells Roda's parts apart and catches outdated ones; it does not stop a program running as the same user (section 3).
   5. The caller must stay on the list: every request on an open connection checks it again. An unreadable list trusts nobody. Rejected connections are logged.
   6. **No "disable checks" dev switch:** Local development registers the built binary's hash explicitly in a local manifest rather than turning verification off.

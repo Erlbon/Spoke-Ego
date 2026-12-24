@@ -94,7 +94,8 @@ public sealed class EgoService
         return new SecretSetResult(meta.SecretId, meta.Version, meta.UpdatedUtc);
     }
 
-    public async Task<SecretGetResult> SecretGetAsync(string callerId, SecretGetRequest request, CancellationToken ct = default)
+    /// <param name="alwaysAsk">True for a caller that the list of trusted programs does not name fully: no standing permission counts.</param>
+    public async Task<SecretGetResult> SecretGetAsync(string callerId, SecretGetRequest request, CancellationToken ct = default, bool alwaysAsk = false)
     {
         ArgumentNullException.ThrowIfNull(request);
         _replay.ValidateAndRecord(request.Meta);
@@ -109,6 +110,8 @@ public sealed class EgoService
         }
 
         GrantPolicy policy = _grants.ResolvePolicy(callerId, request.SecretId, meta.OwnerCaller);
+        if (alwaysAsk && policy < GrantPolicy.AskEveryTime)
+            policy = GrantPolicy.AskEveryTime;
 
         bool helloPassed = false;
 
@@ -131,8 +134,17 @@ public sealed class EgoService
 
             case GrantPolicy.AskOnce:
             case GrantPolicy.AskEveryTime:
-                ApprovalDecision decision = await _prompter.PromptAsync(
-                    callerId, request.SecretId, meta.Label, request.Reason, ct).ConfigureAwait(false);
+                ApprovalDecision decision;
+                try
+                {
+                    decision = await _prompter.PromptAsync(
+                        callerId, request.SecretId, meta.Label, request.Reason, ct).ConfigureAwait(false);
+                }
+                catch (EgoException ex) when (ex.ErrorCode == EgoErrorCode.PromptTimeout)
+                {
+                    _audit.Append(callerId, "secret.get", request.SecretId, "timed_out", policy.ToString());
+                    throw;
+                }
 
                 if (decision == ApprovalDecision.Deny)
                 {
@@ -150,7 +162,7 @@ public sealed class EgoService
                     }
                 }
 
-                if (decision != ApprovalDecision.AllowOnce)
+                if (decision != ApprovalDecision.AllowOnce && !alwaysAsk)
                 {
                     GrantPolicy answer = decision == ApprovalDecision.AlwaysAllow ? GrantPolicy.Silent : GrantPolicy.WindowsHello;
                     if (_grants.TryAnswerPrompt(callerId, request.SecretId, meta.OwnerCaller, policy, answer))
@@ -215,9 +227,18 @@ public sealed class EgoService
         bool deleted = _vault.Delete(request.SecretId);
         if (deleted)
         {
+            // Read before the grants go: only these callers may know that the secret existed.
+            string[] readers = _grants.List()
+                .Select(g => g.CallerId)
+                .Where(c => _grants.ResolvePolicy(c, request.SecretId, existing.OwnerCaller) != GrantPolicy.Deny)
+                .Append(existing.OwnerCaller)
+                .Append(EgoConstants.RodaShellCallerId)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
             _grants.RemoveGrantsForSecret(request.SecretId);
             _audit.Append(callerId, "secret.delete", request.SecretId, "deleted", "owner");
-            await _notifications.NotifyGrantRevokedAsync(null, request.SecretId, "secret_deleted", ct).ConfigureAwait(false);
+            foreach (string reader in readers)
+                await _notifications.NotifyGrantRevokedAsync(reader, request.SecretId, "secret_deleted", ct).ConfigureAwait(false);
             await _notifications.NotifySecretChangedAsync(request.SecretId, existing.OwnerCaller, "deleted", existing.Version, ct).ConfigureAwait(false);
         }
         return new SecretDeleteResult(deleted);

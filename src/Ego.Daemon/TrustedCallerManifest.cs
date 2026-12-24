@@ -13,7 +13,8 @@ public sealed record TrustedCallerEntry(
     [property: JsonPropertyName("sha256")] string Sha256);
 
 /// <param name="IsStillTrusted">False once the manifest no longer lists the caller at the path it connected from.</param>
-public sealed record VerifiedCaller(string CallerId, Func<bool> IsStillTrusted);
+/// <param name="AlwaysAsk">True when the manifest gives no path for the caller: the person is asked before every read.</param>
+public sealed record VerifiedCaller(string CallerId, Func<bool> IsStillTrusted, bool AlwaysAsk = false);
 
 public interface ICallerVerifier
 {
@@ -100,9 +101,27 @@ public sealed class WindowsCallerVerifier : ICallerVerifier
 
         string exePath = GetProcessImagePath(pid);
         string actualHash = ComputeFileSha256(exePath);
-        string normalizedExe = Path.GetFullPath(exePath);
 
-        foreach (TrustedCallerEntry entry in GetCurrentEntries())
+        if (FindEntry(GetCurrentEntries(), exePath, actualHash) is { } entry)
+        {
+            return new VerifiedCaller(entry.CallerId, () => GetCurrentEntries().Any(e =>
+                string.Equals(e.CallerId, entry.CallerId, StringComparison.Ordinal) &&
+                string.Equals(e.Path, entry.Path, StringComparison.OrdinalIgnoreCase)), string.IsNullOrWhiteSpace(entry.Path));
+        }
+
+        throw new EgoException(EgoErrorCode.CallerUntrusted, $"Untrusted caller binary: '{Path.GetFileName(exePath)}'.");
+    }
+
+    /// <summary>
+    /// The entry with both the path and the hash of the program. An entry without a path, from an older or hand-made file,
+    /// matches on its hash only when no full entry does, and never for roda-shell: Roda answers the questions itself.
+    /// </summary>
+    public static TrustedCallerEntry? FindEntry(IReadOnlyList<TrustedCallerEntry> entries, string exePath, string actualHash)
+    {
+        string normalizedExe = Path.GetFullPath(exePath);
+        TrustedCallerEntry? withoutPath = null;
+
+        foreach (TrustedCallerEntry entry in entries)
         {
             if (string.IsNullOrWhiteSpace(entry.CallerId) || string.IsNullOrWhiteSpace(entry.Sha256))
                 continue;
@@ -111,19 +130,18 @@ public sealed class WindowsCallerVerifier : ICallerVerifier
             if (!hashMatches)
                 continue;
 
-            if (!string.IsNullOrWhiteSpace(entry.Path))
+            if (string.IsNullOrWhiteSpace(entry.Path))
             {
-                string expectedPath = Path.GetFullPath(entry.Path);
-                if (!string.Equals(normalizedExe, expectedPath, StringComparison.OrdinalIgnoreCase))
-                    continue;
+                if (!string.Equals(entry.CallerId, EgoConstants.RodaShellCallerId, StringComparison.Ordinal))
+                    withoutPath ??= entry;
             }
-
-            return new VerifiedCaller(entry.CallerId, () => GetCurrentEntries().Any(e =>
-                string.Equals(e.CallerId, entry.CallerId, StringComparison.Ordinal) &&
-                string.Equals(e.Path, entry.Path, StringComparison.OrdinalIgnoreCase)));
+            else if (string.Equals(normalizedExe, Path.GetFullPath(entry.Path), StringComparison.OrdinalIgnoreCase))
+            {
+                return entry;
+            }
         }
 
-        throw new EgoException(EgoErrorCode.CallerUntrusted, $"Untrusted caller binary: '{Path.GetFileName(exePath)}'.");
+        return withoutPath;
     }
 
     public static string ComputeFileSha256(string filePath)
