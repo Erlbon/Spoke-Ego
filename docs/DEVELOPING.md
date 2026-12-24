@@ -38,9 +38,12 @@ The daemon runs until its process ends or it gets Ctrl+C. When it cannot start, 
 
 ## Releases
 
-1. Set the version in `Directory.Build.props`, and commit. `pack.ps1` stops if there are changes that are not committed.
-2. Run `pack.ps1`. It runs the tests, then makes the zip file and `SHA256SUMS` in `release\`.
-3. Put both files on a GitHub release with the tag `v<version>`.
+1. Set the version in `Directory.Build.props`.
+2. Write the release notes in `docs/release-notes/<version>.md`.
+3. Open a pull request. GitHub tests, packs and starts the program on Windows.
+4. Merge it. GitHub does the same again and then publishes the release. If a test fails, it publishes nothing.
+
+`pack.ps1` runs the tests and makes the files in `release\`. It stops if there are changes that are not committed.
 
 The zip holds a self-contained `ego-daemon.exe` for 64-bit Windows, the licence files and `README.md`. Roda's Spoke Manager
 downloads it and checks it against `SHA256SUMS`.
