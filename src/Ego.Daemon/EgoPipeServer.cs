@@ -190,7 +190,7 @@ public sealed class EgoPipeServer : IGrantNotificationSink, IApprovalPrompter, I
             try
             {
                 ApprovalPromptResponse res = await shell.Rpc.InvokeWithParameterObjectAsync<ApprovalPromptResponse>(
-                    "approval.prompt", req, timeoutCts.Token).ConfigureAwait(false);
+                    "approval.prompt", req, timeoutCts.Token).WaitAsync(timeoutCts.Token).ConfigureAwait(false);   // the token alone only asks the other side to stop
                 return Enum.GetNames<ApprovalDecision>().Contains(res.Decision)
                     ? Enum.Parse<ApprovalDecision>(res.Decision)
                     : ApprovalDecision.Deny;

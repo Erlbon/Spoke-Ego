@@ -9,7 +9,7 @@ Ego keeps everything in one folder: `%LOCALAPPDATA%\Roda\Spoke-Ego`. To open it,
 |---|---|
 | `vault.json` | Your secrets, encrypted. Their names, owners and dates are not encrypted. |
 | `grants.json` | The rules: which program can read which secret. |
-| `callers.json` | The programs that Ego trusts. Roda writes this file. |
+| `callers.json` | The programs that Ego trusts, each with its path and its hash. Roda writes this file. |
 | `audit.jsonl` and `audit.head.json` | The activity log, and its sealed end. They belong together. |
 | `daemon.lock` | Stops a second Ego from using the same files. |
 | `vault.v1.json` and `grants.v1.json` | Your files as version 0.1.0 left them. Ego made these copies when it moved to the new vault format. |
@@ -22,11 +22,11 @@ Ego keeps everything in one folder: `%LOCALAPPDATA%\Roda\Spoke-Ego`. To open it,
 ## What is in the activity log
 
 The log has one line for each time that a program reads, saves or deletes a secret, or changes a rule. It also shows
-most refused requests, and refused programs. It never holds the secrets themselves.
+most refused requests, and refused programs. If nobody answers a question in 60 seconds, the log shows `timed_out`. The log never
+holds the secrets themselves.
 
 Not everything is in the log:
 
-- A question that nobody answers in 60 seconds is not in the log.
 - When a program looks at the names of the secrets, that is not in the log.
 - If Ego refuses a connection again and again for the same reason, the log shows it once a minute at most.
 

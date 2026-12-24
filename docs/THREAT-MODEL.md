@@ -84,7 +84,7 @@ Spoke-Ego is a standalone, network-free Windows local daemon (`ego-daemon.exe`) 
 - **Caller verification (every connection):**
   1. Obtain client PID via `GetNamedPipeClientProcessId`.
   2. Open process with `PROCESS_QUERY_LIMITED_INFORMATION` and read full NT/Win32 image path (`QueryFullProcessImageName`).
-  3. Compute SHA-256 of the executable on disk and match `(path, sha256)` against Roda's installed parts manifest (or Ego's own trusted-callers list).
+  3. Compute SHA-256 of the executable on disk and match `(path, sha256)` against Roda's installed parts manifest (or Ego's own trusted-callers list). Both must match. An entry without a path gives no standing permission: every read asks the user, and `roda-shell` is refused.
   4. The hash covers the `.exe` only. It tells Roda's parts apart and catches outdated ones; it does not stop a program running as the same user (section 3).
   5. The caller must stay on the list: every request on an open connection checks it again. An unreadable list trusts nobody. Rejected connections are logged.
   6. **No "disable checks" dev switch:** Local development registers the built binary's hash explicitly in a local manifest rather than turning verification off.
