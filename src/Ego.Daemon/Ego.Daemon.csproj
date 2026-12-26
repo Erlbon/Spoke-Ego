@@ -7,6 +7,12 @@
     <AssemblyName>ego-daemon</AssemblyName>
   </PropertyGroup>
 
+  <!-- without .NET in it: the copy Roda's Spokes share, in the DotNet folder beside Ego's; else the one installed in Windows -->
+  <PropertyGroup Condition="'$(SelfContained)' != 'true'">
+    <AppHostDotNetSearch>AppRelative;Global</AppHostDotNetSearch>
+    <AppHostRelativeDotNet>..\DotNet</AppHostRelativeDotNet>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="StreamJsonRpc" Version="2.26.154" />
   </ItemGroup>
