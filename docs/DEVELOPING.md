@@ -52,5 +52,6 @@ The daemon runs until its process ends or it gets Ctrl+C. When it cannot start, 
 
 `pack.ps1` runs the tests and makes the files in `release\`. It stops if there are changes that are not committed.
 
-The zip holds a self-contained `ego-daemon.exe` for 64-bit Windows, the licence files and `README.md`. Roda's Spoke Manager
-downloads it and checks it against `SHA256SUMS`.
+Each zip holds `ego-daemon.exe` for 64-bit Windows, the licence files and `README.md`. The one whose name ends in `-net10` is
+small and runs on the .NET that Roda's Spokes share; the other has .NET in it. Roda's Spoke Manager downloads the small one, or
+the other if it cannot get .NET, and checks it against `SHA256SUMS`.

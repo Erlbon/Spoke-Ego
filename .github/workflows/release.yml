@@ -54,7 +54,10 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: ./tests/Start-Packed.ps1 -Zip "release/Spoke-Ego-$env:VERSION-win-x64.zip" -Version $env:VERSION -Exe ego-daemon.exe -Pictures "$env:RUNNER_TEMP/windows" -NoWindow
+        run: |
+          foreach ($zip in "Spoke-Ego-$env:VERSION-win-x64.zip", "Spoke-Ego-$env:VERSION-win-x64-net10.zip") {
+            ./tests/Start-Packed.ps1 -Zip "release/$zip" -Version $env:VERSION -Exe ego-daemon.exe -Pictures "$env:RUNNER_TEMP/windows" -NoWindow
+          }
 
       - name: Keep the picture of the window
         if: always()
